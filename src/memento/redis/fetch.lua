@@ -1,19 +1,42 @@
+-- Reply shapes after RESP2/Carmine decoding (Java indexes are zero-based):
+-- 1 element:  [null]                         missing, loading disabled
+-- 2 elements: [null, record-key-bytes]        blocked by active invalidation
+-- 3 elements: [1, value-or-marker-bytes, 0]   existing key
+--             [null, our-marker-bytes, epoch] newly claimed miss
+-- Check length 2 before interpreting the presence flag. Lua false preserves a
+-- null array element; Lua nil would truncate the reply at that position.
 local load_marker = _:load-marker;
 local fade = tonumber(_:fade-ms)
 local ret = redis.call('get', _:k)
 
 if ret then
-  -- fast path, value is there
-  if ret:byte(1) ~= 0x03 and fade > 0 then
-    -- if both ttl and fade are set, then fade cannot extend expire after write expiration
-    -- fade must be smaller than ttl otherwise fade is useless, enforce this elsewhere though
-    redis.call('pexpire', _:k, fade)
+  if ret:byte(1) ~= 0x03 then
+    if redis.call('scard', _:active-invalidation-records-key) > 0 then
+        local active_invalidations = redis.call('smembers', _:active-invalidation-records-key)
+      for i = 1, #active_invalidations do
+        local invalidation = active_invalidations[i]
+        if redis.call('exists', invalidation) == 0 then
+          redis.call('srem', _:active-invalidation-records-key, invalidation)
+        else
+          local sec_ids = redis.call('hkeys', invalidation)
+          for j = 1, #sec_ids do
+            if redis.call('sismember', sec_ids[j], _:entry-indexes-key) == 1 then
+              return {false, invalidation}
+            end
+          end
+        end
+      end
+    end
+    if fade > 0 then
+      -- if both ttl and fade are set, then fade cannot extend expire after write expiration
+      -- fade must be smaller than ttl otherwise fade is useless, enforce this elsewhere though
+      redis.call('pexpire', _:k, fade)
+    end
   end
-  local current_epoch = tonumber(redis.call('get', _:epoch-key) or '0')
-  return {true, ret, current_epoch}
+  return {true, ret, 0}
 else
   if _:load == "0" then
-    return {false, nil, 0}
+    return {false}
   else
     local validation_epoch = tonumber(redis.call('get', _:epoch-key) or '0')
     redis.call('set', _:k, load_marker, 'PX', tonumber(_:load-ms))

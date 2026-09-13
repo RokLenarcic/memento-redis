@@ -15,17 +15,17 @@ import java.io.IOException;
 public final class EntryEnvelope {
 
     // -------------------------------------------------------------------------
-    // Wire protocol (see doc/future-tag-invalidation.md)
+    // Wire protocol (see doc/secondary-index-invalidation.md)
     //
     // All Redis values are framed with a leading discriminator byte:
-    //   0x01  untagged entry:  [0x01][nippy(value)]
-    //   0x02  tagged entry:    [0x02][nippy(tagIdents)][nippy(value)]
+    //   0x01  plain entry:     [0x01][nippy(value)]
+    //   0x02  indexed entry:   [0x02][nippy(secIds)][nippy(value)]
     //   0x03  load marker:     [0x03][16B UUID] (handled by Load)
     // -------------------------------------------------------------------------
 
-    public static final byte TAG_UNTAGGED = 0x01;
-    public static final byte TAG_TAGGED = 0x02;
-    public static final byte TAG_LOAD_MARKER = 0x03;
+    public static final byte TYPE_PLAIN = 0x01;
+    public static final byte TYPE_INDEXED = 0x02;
+    public static final byte TYPE_LOAD_MARKER = 0x03;
 
     private static final IFn FREEZE_TO_OUT;
     private static final IFn THAW_FROM_IN;
@@ -41,24 +41,24 @@ public final class EntryEnvelope {
 
     public static byte[] writeEnvelope(Object value) {
         Object entryValue = value;
-        IPersistentSet tagIdents = null;
+        IPersistentSet secIds = null;
         if (value instanceof EntryMeta) {
             EntryMeta entry = (EntryMeta) value;
             if (entry.isNoCache()) {
                 throw new IllegalArgumentException("Cannot store a no-cache EntryMeta");
             }
             entryValue = entry.getV();
-            tagIdents = entry.getTagIdents();
+            secIds = entry.getSecIds();
         }
         try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
             DataOutputStream dos = new DataOutputStream(baos);
-            if (tagIdents == null || tagIdents.count() == 0) {
-                dos.writeByte(TAG_UNTAGGED);
+            if (secIds == null || secIds.count() == 0) {
+                dos.writeByte(TYPE_PLAIN);
                 FREEZE_TO_OUT.invoke(dos, entryValue);
             } else {
-                dos.writeByte(TAG_TAGGED);
-                FREEZE_TO_OUT.invoke(dos, tagIdents);
+                dos.writeByte(TYPE_INDEXED);
+                FREEZE_TO_OUT.invoke(dos, secIds);
                 FREEZE_TO_OUT.invoke(dos, entryValue);
             }
             dos.flush();
@@ -70,8 +70,8 @@ public final class EntryEnvelope {
 
     /**
      * Returns true if {@code value} is a non-empty {@code byte[]} whose first
-     * byte is a known value-envelope discriminator (0x01 untagged or 0x02
-     * tagged). Returns false for load markers, other byte sequences, and
+     * byte is a known value-envelope discriminator (0x01 plain or 0x02
+     * secondary-indexed). Returns false for load markers, other byte sequences, and
      * non-byte[] values. Callers that need to distinguish entries from load
      * markers or corrupt bytes should test with this before decoding.
      */
@@ -84,13 +84,13 @@ public final class EntryEnvelope {
             return false;
         }
         byte tag = env[0];
-        return tag == TAG_UNTAGGED || tag == TAG_TAGGED;
+        return tag == TYPE_PLAIN || tag == TYPE_INDEXED;
     }
 
     /**
      * Decode an envelope byte array. Pure: no side effects, no callbacks.
-     *   0x01 untagged → value (cached nil is wrapped as EntryMeta)
-     *   0x02 tagged   → EntryMeta carrying tag idents
+     *   0x01 plain             → value (cached nil is wrapped as EntryMeta)
+     *   0x02 secondary-indexed → EntryMeta carrying secondary IDs
      *   0x03 load marker → EntryMeta.absent
      *   anything else → EntryMeta.absent
      *
@@ -101,12 +101,12 @@ public final class EntryEnvelope {
         ByteArrayInputStream bais = new ByteArrayInputStream(env, 1, env.length - 1);
         DataInputStream dis = new DataInputStream(bais);
         switch (env[0]) {
-            case TAG_UNTAGGED:
+            case TYPE_PLAIN:
                 Object value = THAW_FROM_IN.invoke(dis);
                 return value == null ? new EntryMeta(null, false, null) : value;
-            case TAG_TAGGED:
-                IPersistentSet tagIdents = (IPersistentSet) THAW_FROM_IN.invoke(dis);
-                return new EntryMeta(THAW_FROM_IN.invoke(dis), false, tagIdents);
+            case TYPE_INDEXED:
+                IPersistentSet secIds = (IPersistentSet) THAW_FROM_IN.invoke(dis);
+                return new EntryMeta(THAW_FROM_IN.invoke(dis), false, secIds);
             default:
                 return EntryMeta.absent;
         }

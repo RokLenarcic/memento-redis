@@ -33,12 +33,11 @@
   (keys/entry-key test-keygen "" (Segment. identity identity "" {}) k))
 
 (defn- ->wire-bytes
-  "Coerce a test fixture value to the bytes that should land in Redis under the
-  post-spec wire format (§5.1):
+  "Coerce a test fixture value to the bytes that should land in Redis:
     UUID           → 17-byte [0x03][16B UUID] form
     byte[]         → passed through (caller has already prepared envelope bytes)
     anything else  → envelope-frozen via EntryEnvelope/writeEnvelope (auto-discriminator
-                     selection by tag presence)"
+                     selection by secondary-ID presence)"
   ^bytes [v]
   (cond
     (instance? UUID v) (Load/loadMarkerBytes v)
@@ -46,7 +45,7 @@
     :else (EntryEnvelope/writeEnvelope v)))
 
 (defn add-entry
-  "Add a full test generator keyed entry. Encodes v to the §5.1 wire format
+  "Add a full test generator keyed entry. Encodes v to the current wire format
   before writing so reads via car/parse-raw observe a real envelope."
   [k v]
   (car/wcar {} (car/set (test-key k) (car/raw (->wire-bytes v)))))
@@ -64,8 +63,8 @@
       (nil? raw) nil
       (Load/isLoadMarker raw) (Load/loadMarker raw)
       (and (pos? (alength raw))
-            (or (= EntryEnvelope/TAG_UNTAGGED (aget raw 0))
-                (= EntryEnvelope/TAG_TAGGED   (aget raw 0))))
+            (or (= EntryEnvelope/TYPE_PLAIN (aget raw 0))
+                (= EntryEnvelope/TYPE_INDEXED (aget raw 0))))
           (EntryMeta/unwrap (EntryEnvelope/readEnvelope raw))
       :else raw)))
 
@@ -81,8 +80,8 @@
           (nil? raw) nil
           (Load/isLoadMarker raw) (Load/loadMarker raw)
           (and (pos? (alength raw))
-                (or (= EntryEnvelope/TAG_UNTAGGED (aget raw 0))
-                    (= EntryEnvelope/TAG_TAGGED   (aget raw 0))))
+                (or (= EntryEnvelope/TYPE_PLAIN (aget raw 0))
+                    (= EntryEnvelope/TYPE_INDEXED (aget raw 0))))
       (EntryMeta/unwrap (EntryEnvelope/readEnvelope raw))
           :else raw)))))
 
@@ -107,7 +106,7 @@
 
 (defn unwrap-as-map
   "Helper for tests that previously expected `as-map` to return plain values.
-  Post-§5.4.3 `as-map` returns `Map<key, EntryMeta>`; this helper unwraps to
+  `as-map` returns `Map<key, EntryMeta>`; this helper unwraps to
   `Map<key, value>` so existing equality assertions keep working."
   [m]
   (into {} (map (fn [[k v]]

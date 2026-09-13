@@ -43,21 +43,40 @@
         cache-name ""
         segment (memento.base.Segment. identity identity "e" {})
         entry-key (keys/entry-key kg cache-name segment [1])
-        epoch-key (keys/epoch-key kg cache-name)
-        tag-epochs-key (keys/tag-epochs-key kg cache-name)]
-    (is (= [util/prefix cache-name "e"] epoch-key))
-    (is (= [util/prefix cache-name "t"] tag-epochs-key))
+        epoch-key (keys/epoch-key kg)
+        sec-id-epochs-key (keys/sec-id-epochs-key kg)
+         active-invalidation-records-key (keys/active-invalidation-records-key kg)
+        active-invalidation-key (keys/active-invalidation-key kg "token")
+        entry-sec-index-key (keys/entry-sec-index-key kg entry-key)]
+    (is (= ["MMRS-TEST" "e" nil] epoch-key))
+    (is (= ["MMRS-TEST" "t" nil] sec-id-epochs-key))
+     (is (= ["MMRS-TEST" "a" nil] active-invalidation-records-key))
+    (is (= ["MMRS-TEST" "a" "token"] active-invalidation-key))
+    (is (not (keys/entry-key? kg cache-name active-invalidation-key)))
+    (is (not (keys/entry-key? kg cache-name entry-sec-index-key)))
     (is (= [util/prefix cache-name "e" [1]] entry-key))
     (is (not= epoch-key entry-key))
     (is (keys/entry-key? kg cache-name entry-key))
     (is (not (keys/entry-key? kg cache-name epoch-key)))
-    (is (not (keys/entry-key? kg cache-name tag-epochs-key)))
+    (is (not (keys/entry-key? kg cache-name sec-id-epochs-key)))
+     (is (not (keys/entry-key? kg cache-name active-invalidation-records-key)))
     (car/wcar {}
       (car/set epoch-key 1)
-      (car/set tag-epochs-key 1)
+      (car/set sec-id-epochs-key 1)
       (car/set entry-key 1))
-    (is (= #{epoch-key tag-epochs-key entry-key}
+    (is (= #{entry-key}
            (set (car/wcar {} (car/keys (keys/cache-wildcard-key kg cache-name))))))))
+
+(deftest active-invalidation-keys-do-not-collide-with-sec-index-test
+  (let [kg util/test-keygen]
+     (is (not= (keys/active-invalidation-records-key kg)
+              (keys/sec-index-id-key kg "a")))
+    (is (not= (keys/active-invalidation-key kg "token")
+              (keys/sec-index-id-key kg ["a" "token"])))
+    (is (not= (keys/sec-indexes-key kg)
+              (keys/sec-index-id-key kg nil)))
+    (is (not= (keys/entry-sec-index-key kg [:entry])
+              (keys/sec-index-id-key kg [:entry])))))
 
 (deftest wildcard-exact-length-test
   (testing "wildcard-exact-length matches only one-deeper descendants"
@@ -81,13 +100,13 @@
           cname "C"
           seg-e (memento.base.Segment. identity identity "e" {})
           seg-t (memento.base.Segment. identity identity "t" {})
-          epoch-k (keys/epoch-key kg cname)
-          tag-epochs-k (keys/tag-epochs-key kg cname)
+          epoch-k (keys/epoch-key kg)
+          sec-id-epochs-k (keys/sec-id-epochs-key kg)
           entry-k-e (keys/entry-key kg cname seg-e [1])
           entry-k-t (keys/entry-key kg cname seg-t [2])]
       (car/wcar {}
         (car/set epoch-k 1)
-        (car/set tag-epochs-k 1)
+        (car/set sec-id-epochs-k 1)
         (car/set entry-k-e 1)
         (car/set entry-k-t 1))
       (is (= [entry-k-e]
@@ -95,6 +114,6 @@
       (is (= [entry-k-t]
              (car/wcar {} (car/keys (keys/segment-wildcard-key kg cname seg-t)))))
       (is (not (keys/segment-key? kg cname seg-e epoch-k)))
-      (is (not (keys/segment-key? kg cname seg-t tag-epochs-k)))
+      (is (not (keys/segment-key? kg cname seg-t sec-id-epochs-k)))
       (is (keys/segment-key? kg cname seg-e entry-k-e))
       (is (keys/segment-key? kg cname seg-t entry-k-t)))))

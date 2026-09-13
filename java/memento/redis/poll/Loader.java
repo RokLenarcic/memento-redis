@@ -3,10 +3,7 @@ package memento.redis.poll;
 import clojure.lang.*;
 import memento.base.Durations;
 import memento.base.EntryMeta;
-import memento.base.InvalidationClock;
 import memento.base.Segment;
-import memento.base.TagInvalidation;
-import memento.caffeine.SpecialPromise;
 import memento.redis.EntryEnvelope;
 
 import java.util.ArrayList;
@@ -26,10 +23,10 @@ public class Loader {
      *   Adjust this setting appropriately via memento.redis.load_marker_fade system property.
      *
      */
-    public static final int LOAD_MARKER_FADE_SEC = Integer.parseInt(System.getProperty("memento.redis.load_marker_fade", "5"));
+    public static final int LOAD_MARKER_FADE_SEC = Integer.getInteger("memento.redis.load_marker_fade", 5);
+    public static final long INVALIDATION_POLL_MS = Long.getLong("memento.redis.invalidation_poll", 40L);
 
 
-    private final Object cacheName;
     private final Object keysGenerator;
 
     private final IFn retFn;
@@ -44,8 +41,7 @@ public class Loader {
 
     private final ConcurrentHashMap<Object, ConcurrentHashMap<Object, Load>> maint;
 
-    public Loader(Object cacheName, Object keysGenerator, IFn retFn, IFn retExFn, Object ttl, Object fade, IFn ttlFn, boolean doHitDetection, ConcurrentHashMap<Object, ConcurrentHashMap<Object, Load>> maint, LoaderSupport s) {
-        this.cacheName = cacheName;
+    public Loader(Object keysGenerator, IFn retFn, IFn retExFn, Object ttl, Object fade, IFn ttlFn, boolean doHitDetection, ConcurrentHashMap<Object, ConcurrentHashMap<Object, Load>> maint, LoaderSupport s) {
         this.keysGenerator = keysGenerator;
         this.retFn = retFn;
         this.retExFn = retExFn;
@@ -59,34 +55,31 @@ public class Loader {
 
     private final LoaderSupport s;
 
-    private IPersistentVector completeLoadKeys(Object k, IPersistentSet tagIdents) {
+    private IPersistentVector completeLoadKeys(Object k, IPersistentSet secIds) {
 
-        return s.completeLoadKeys(cacheName, keysGenerator, k, tagIdents);
+        return s.completeLoadKeys(keysGenerator, k, secIds);
     }
 
     public ConcurrentHashMap<Object, Load> connMap(Object conn) {
-        return maint.computeIfAbsent(conn, x -> {
-            s.ensureListener(conn);
-            return new ConcurrentHashMap<>(16, 0.75f, 8);
-        });
+        return maint.computeIfAbsent(conn, x -> new ConcurrentHashMap<>(16, 0.75f, 8));
     }
 
 
     public void putEntries(Object conn, Segment segment, IPersistentMap argsToVals, IFn keyFn) {
-        HashMap<Long, ArrayList<EntryPut>> untaggedByExpiry = new HashMap<>();
+        HashMap<Long, ArrayList<EntryPut>> plainByExpiry = new HashMap<>();
         for (ISeq seq = argsToVals.seq(); seq != null; seq = seq.next()) {
             IMapEntry e = (IMapEntry) seq.first();
             Object key = keyFn.invoke(segment, e.key());
             Object value = e.val();
-            IPersistentSet tagIdents = tagIdents(value);
+            IPersistentSet secIds = secIds(value);
             Long expire = expiryMs(segment, key, value);
-            if (tagIdents != null && tagIdents.count() > 0) {
-                s.putValue(conn, cacheName, keysGenerator, key, value, expire);
+            if (secIds != null && secIds.count() > 0) {
+                s.putValue(conn, keysGenerator, key, value, expire);
             } else {
-                untaggedByExpiry.computeIfAbsent(expire, x -> new ArrayList<>()).add(new EntryPut(key, value));
+                plainByExpiry.computeIfAbsent(expire, x -> new ArrayList<>()).add(new EntryPut(key, value));
             }
         }
-        for (Map.Entry<Long, ArrayList<EntryPut>> e : untaggedByExpiry.entrySet()) {
+        for (Map.Entry<Long, ArrayList<EntryPut>> e : plainByExpiry.entrySet()) {
             ArrayList<EntryPut> puts = e.getValue();
             for (int offset = 0; offset < puts.size(); offset += 100) {
                 int end = Math.min(offset + 100, puts.size());
@@ -97,18 +90,18 @@ public class Loader {
                     keys.add(put.key);
                     values.add(put.value);
                 }
-                s.putValues(conn, keys, values, e.getKey());
+                s.putValues(conn, keysGenerator, keys, values, e.getKey());
             }
         }
     }
 
-    private static IPersistentSet tagIdents(Object value) {
+    private static IPersistentSet secIds(Object value) {
         if (value instanceof EntryMeta) {
             EntryMeta entry = (EntryMeta) value;
             if (entry.isNoCache()) {
                 throw new IllegalArgumentException("Cannot store a no-cache EntryMeta");
             }
-            return entry.getTagIdents();
+            return entry.getSecIds();
         }
         return null;
     }
@@ -176,7 +169,7 @@ public class Loader {
             } else if (o instanceof EntryMeta) {
                 EntryMeta em = (EntryMeta) o;
                 if (em.getV() instanceof IObj) {
-                    return new EntryMeta(markCachedMeta((IObj)em.getV()), em.isNoCache(), em.getTagIdents());
+                    return new EntryMeta(markCachedMeta((IObj)em.getV()), em.isNoCache(), em.getSecIds());
                 }
             }
         }
@@ -184,181 +177,189 @@ public class Loader {
     }
 
     private Object await(Object key, Load l) throws Throwable {
-        // §5.9: joiners (same-JVM or cross-JVM) must observe the same
-        // hit-marking behavior as direct hits served by the get hit branch.
-        // markCached is a no-op when doHitDetection is false.
+        // Local joiners count as hits. unwrap and markCached preserve the absent
+        // sentinel so cancellation still triggers the caller's outer retry.
         Object v = EntryMeta.unwrap(l.getPromise().await(key));
         return markCached(v);
     }
 
     /**
-     * Resolve a value for {@code key}, either by loading it ourselves or by joining an
-     * in-progress load. Returns {@link EntryMeta#absent} to signal the caller to re-loop
-     * (the load was invalidated mid-flight or raced with another writer).
-     * <p>
-     * Orchestration of the our-load branch:
-     * <ol>
-     *   <li>{@code loads.putIfAbsent} arbitrates which thread becomes the loader for this
-     *       key. Concurrent callers in the same JVM observe the existing {@link Load} and
-     *       go down the joiner branch ({@code await} on its {@link SpecialPromise}).</li>
-     *   <li>{@code fetchEntry} (fetch.lua) atomically either claims the Redis slot with our
-     *       load marker (and captures the cache's current {@code validation_epoch}) or
-     *       reports an existing value / foreign load marker.</li>
-     *   <li>If we won the claim we invoke the user fn and call {@code p.deliver} to publish
-     *       the value to joiners already blocked on {@code SpecialPromise.await} — that is
-     *       the sole channel they receive it through; they will <em>not</em> re-read the
-     *       delegate map.</li>
-     *   <li>{@code completeLoad} writes to Redis. The tagged variant (finish-load-w-sec.lua)
-     *       can return {@code -1} if a tag we depend on was invalidated between fetch and
-     *       finish. On {@code -1} we {@code p.reject()} — this overwrites the promise's
-     *       result with {@link EntryMeta#absent} so joiners woken by {@code releaseResult}
-     *       observe a miss and re-loop. The script itself removes our load marker from Redis
-     *       on the {@code -1} path, so cross-process joiners also retry promptly.</li>
-     *   <li>The {@code finally} performs cleanup in two steps, in order:
-     *     <ul>
-     *       <li>{@code loads.remove(key, newLoad)} — identity-safe (only removes if the
-     *           mapping is still {@code newLoad}). Running this <em>after</em> {@code deliver}
-     *           maximises same-JVM coalescing: late same-JVM callers that arrive between
-     *           {@code deliver} and this removal still hit the joiner branch and attach to
-     *           our promise, immediately reading the published result once the latch opens.
-     *           Redis arbitrates any duplicate work across processes via the load-marker
-     *           check in finish-load.lua, so this strictly improves coalescing without
-     *           weakening cross-JVM correctness.</li>
-     *       <li>{@code p.releaseResult()} opens the latch.
-     *           <strong>It must run after {@code deliver}/{@code reject}/{@code deliverException}</strong>
-     *           so joiners observe a terminal state, never a transient one. Java's try/finally
-     *           guarantees this ordering.</li>
-     *     </ul>
-     *     This (remove, then release) ordering is applied consistently across the cached-hit,
-     *     local-load, and {@code em.isNoCache()} paths.
-     *   </li>
-     * </ol>
-     * The {@code em.isNoCache()} sub-branch is a special case: the value is delivered through
-     * the promise channel (joiners get it once) and {@code abandonLoad} clears the load marker
-     * in Redis, but no value is written. The cache stays empty for this key.
+     * One local owner retries Redis claims and maintenance waits while joiners await
+     * its final result. Cancellation returns {@link EntryMeta#absent} for an outer retry.
+     * Redis-level retries keep the same promise pending; only a final result, failure,
+     * or local cancellation releases joiners.
      */
     public Object get(Object conn, Segment segment, ISeq args, Object key) throws Throwable {
-        Load newLoad = new Load(InvalidationClock.current(), cacheName, keysGenerator);
+        // Join an existing local owner, or become the owner of all Redis retries.
+        Load newLoad = new Load(keysGenerator);
         ConcurrentHashMap<Object, Load> loads = connMap(conn);
         Load prevLoad = loads.putIfAbsent(key, newLoad);
-        if (prevLoad == null) {
-            SpecialPromise p = newLoad.getPromise();
-            IPersistentVector entry = fetchEntry(conn, segment, args, key, newLoad, p, loads);
-            if (entry == null) {
-                return EntryMeta.absent;
-            }
-
-            // car/parse-raw decodes Lua true as 1 and false as nil.
-            if (entry.valAt(0) != null) {
-                byte[] raw = (byte[])entry.valAt(1);
-                if (Load.isLoadMarker(raw)) {
-                    // Foreign loader owns the slot. We do not own a Redis marker;
-                    // maintenance or invalidation is responsible for completing this promise.
-                    newLoad.foreignLoad();
-                    return await(key, newLoad);
-                }
-
-                try {
-                    // Unknown / corrupt bytes (e.g. version 1.x entries): drop
-                    // the key so we don't keep returning absent forever
-                    // (§5.4.2 livelock prevention). Marker bytes were already
-                    // handled above, so this only fires on stale/legacy values.
-                    if (!EntryEnvelope.isEntryEnvelope(raw)) {
-                        s.delEntry(conn, key);
-                        return EntryMeta.absent;
-                    }
-                    // value envelope - dispatch on discriminator (§5.4)
-                    Object ret = EntryEnvelope.readEnvelope(raw);
-                    Object marked = markCached(ret);
-                    long invEpoch = latestTagInvalidation(ret);
-                    return p.deliver(marked, invEpoch) ? EntryMeta.unwrap(marked) : EntryMeta.absent;
-                } catch (Throwable t) {
-                    if (!p.isInvalid()) {
-                        p.deliverException(retExFn == null ? t : (Throwable) retExFn.invoke(args, t));
-                        throw t;
-                    }
-                    return EntryMeta.absent;
-                } finally {
-                    // See class-level Javadoc on get(): identity-safe remove-then-release,
-                    // run after deliver so late same-JVM joiners coalesce onto our promise.
-                    loads.remove(key, newLoad);
-                    p.releaseResult();
-                }
-            } else {
-                try {
-                    Long validationEpoch = ((Number)entry.valAt(2)).longValue();
-                    newLoad.setValidationEpoch(validationEpoch);
-                    newLoad.ourLoad();
-                    Object result = AFn.applyToHelper(segment.getF(), args);
-                    if (retFn != null) {
-                        result = retFn.invoke(args, result);
-                    }
-                    if (!p.deliver(result, latestTagInvalidation(result))) {
-                        // The SpecialPromise was invalidated
-                        s.abandonLoad(conn, key, newLoad);
-                        return EntryMeta.absent;
-                    }
-                    Long writeExpiry = expiryMs(segment, key, result);
-                    boolean isNoCache = false;
-                    IPersistentSet tagIdents = null;
-                    if (result instanceof EntryMeta) {
-                        EntryMeta em = (EntryMeta) result;
-                        isNoCache = em.isNoCache();
-                        result = em.getV();
-                        tagIdents = em.getTagIdents();
-                    }
-                    if (isNoCache) {
-                        s.abandonLoad(conn, key, newLoad);
-                        return result;
-                    } else if (s.completeLoad(conn, completeLoadKeys(key, tagIdents), result, newLoad, writeExpiry) == LoaderSupport.COMPLETE_LOAD_STALE_TAG) {
-                        p.reject();
-                        return EntryMeta.absent;
-                    } else {
-                        return result;
-                    }
-                } catch (Throwable t) {
-                    try {
-                        s.abandonLoad(conn, key, newLoad);
-                    } catch (Exception e) {
-                        e.printStackTrace();
-                    }
-                    if (!p.isInvalid()) {
-                        p.deliverException(retExFn == null ? t : (Throwable) retExFn.invoke(args, t));
-                        throw t;
-                    }
-                    return EntryMeta.absent;
-                } finally {
-                    loads.remove(key, newLoad);
-                    p.releaseResult();
-                }
-            }
-        } else {
-            // we're already waiting or calculating the entry, await
+        if (prevLoad != null) {
             return await(key, prevLoad);
+        }
+
+        RedisPromise p = newLoad.getPromise();
+        Throwable failure = null;
+        try {
+            p.ownerThread();
+            Long readFade = fadeMs(segment);
+            while (!p.isInvalid()) {
+                newLoad.prepareFetch();
+                IPersistentVector entry = s.fetchEntry(conn, key, newLoad,
+                        LOAD_MARKER_FADE_SEC * 1000, readFade);
+                // Cancellation may race with fetch, even if it successfully claimed a
+                // marker. The finally block cleans up any claim before this owner exits.
+                if (p.isInvalid()) {
+                    return EntryMeta.absent;
+                }
+                // Read blocked by an active invalidation: we claimed no marker.
+                // Wait for that record, then re-fetch to check for other blockers.
+                if (entry.count() == 2) {
+                    newLoad.clearLoadMarker();
+                    newLoad.awaitMaintenance(new MaintenanceWait.InvalidationRecord(entry.valAt(1)),
+                                              "entry " + key);
+                    continue;
+                }
+
+                // Existing Redis entry: a foreign marker, corrupt data, or a cache hit.
+                // car/parse-raw decodes Lua true as 1 and false as nil.
+                if (entry.valAt(0) != null) {
+                    byte[] raw = (byte[]) entry.valAt(1);
+                    newLoad.clearLoadMarker();
+                    if (Load.isLoadMarker(raw)) {
+                        // Polling only wakes us; fetch must revalidate/read the value.
+                        newLoad.awaitMaintenance(new MaintenanceWait.ForeignLoad(),
+                                                  key);
+                        continue;
+                    }
+                    if (!EntryEnvelope.isEntryEnvelope(raw)) {
+                        // Remove an unknown wire format rather than retry it forever.
+                        s.delEntry(conn, key);
+                        continue;
+                    }
+                    Object marked = markCached(EntryEnvelope.readEnvelope(raw));
+                    return p.deliver(marked) ? EntryMeta.unwrap(marked) : EntryMeta.absent;
+                }
+
+                // Cache miss: fetch installed our marker and captured an epoch.
+                // Compute once for all local joiners, then validate before delivery.
+                newLoad.setValidationEpoch(((Number) entry.valAt(2)).longValue());
+                Object result = AFn.applyToHelper(segment.getF(), args);
+                // User code may have ignored the cancellation interrupt.
+                if (p.isInvalid()) {
+                    return EntryMeta.absent;
+                }
+                if (retFn != null) {
+                    result = retFn.invoke(args, result);
+                }
+                Long writeExpiry = expiryMs(segment, key, result);
+                boolean isNoCache = false;
+                IPersistentSet secIds = null;
+                if (result instanceof EntryMeta) {
+                    EntryMeta em = (EntryMeta) result;
+                    isNoCache = em.isNoCache();
+                    result = em.getV();
+                    secIds = em.getSecIds();
+                }
+                IPersistentVector keys = completeLoadKeys(key, secIds);
+                // Result/expiry callbacks may also race with cancellation.
+                if (p.isInvalid()) {
+                    return EntryMeta.absent;
+                }
+                // Cacheable results replace our marker. No-cache results only remove
+                // it, but still need secondary-ID validation before callers can use them.
+                int completion;
+                if (isNoCache) {
+                    completion = secIds == null || secIds.count() == 0
+                                 ? s.abandonLoad(conn, key, newLoad)
+                                 : s.abandonIndexedLoad(conn, keys, newLoad);
+                } else {
+                    completion = s.completeLoad(conn, keys, result, newLoad, writeExpiry);
+                }
+                if (completion == LoaderSupport.COMPLETE_LOAD_STORED) {
+                    newLoad.clearLoadMarker();
+                    // Only already-joined callers share a no-cache result.
+                    if (isNoCache) {
+                        loads.remove(key, newLoad);
+                    }
+                    return p.deliver(result) ? result : EntryMeta.absent;
+                }
+                if (completion == LoaderSupport.COMPLETE_LOAD_ACTIVE_INVALIDATION) {
+                    // Retain our marker while waiting so foreign JVMs also wait.
+                    // Then abandon it and recompute; the old result is discarded.
+                    newLoad.awaitMaintenance(new MaintenanceWait.SecondaryIds(keys),
+                                              "secondary index keys " + keys);
+                    s.abandonLoad(conn, key, newLoad);
+                } else if (completion == LoaderSupport.COMPLETE_LOAD_MARKER_MISMATCH) {
+                    // Our claim expired or was replaced. Back off before re-fetching.
+                    Thread.sleep(INVALIDATION_POLL_MS);
+                }
+                // STALE_SEC_ID already deleted our marker and needs no wait.
+                // Every unsuccessful completion retries with a fresh claim token,
+                // leaving the local result promise pending for existing joiners.
+                newLoad.clearLoadMarker();
+            }
+            return EntryMeta.absent;
+        } catch (Throwable t) {
+            // Share the transformed failure unless local cancellation won delivery.
+            failure = t;
+            Throwable delivered = deliverException(p, args, t);
+            if (delivered != null) {
+                failure = delivered;
+                throw delivered;
+            }
+            return EntryMeta.absent;
+        } finally {
+            finishLoad(conn, key, newLoad, loads, p, failure);
         }
     }
 
-    private IPersistentVector fetchEntry(Object conn, Segment segment, ISeq args, Object key, Load newLoad, SpecialPromise p, ConcurrentHashMap<Object, Load> loads) throws Throwable {
+    /**
+     * Release a local load after its owner exits.
+     * <p>
+     * A non-null marker is a candidate claim that may have reached Redis even when the
+     * fetch call failed before its reply arrived. Abandoning it is marker-equality
+     * protected, so it cannot remove a replacement value or another loader's marker.
+     * The local map entry and result latch are always released, even if Redis cleanup
+     * fails. Cleanup failures are suppressed onto the owner failure when available;
+     * otherwise they are reported because the load has already produced a result.
+     */
+    private void finishLoad(Object conn, Object key, Load load,
+                            ConcurrentHashMap<Object, Load> loads, RedisPromise promise,
+                            Throwable failure) {
         try {
-            Long fadeMs = fadeMs(segment);
-            // no entry in maintenance map, let's try to claim it in Redis
-            return s.fetchEntry(conn, key, newLoad, LOAD_MARKER_FADE_SEC * 1000, fadeMs);
-        } catch (Throwable t) {
-            loads.remove(key, newLoad);
-            try {
-                s.abandonLoad(conn, key, newLoad);
-            } catch (Exception e) {
-                e.printStackTrace();
+            if (load.getLoadMarker() != null) {
+                s.abandonLoad(conn, key, load);
             }
-            if (p.isInvalid()) {
-                p.releaseResult();
-                return null;
+        } catch (Throwable cleanupFailure) {
+            if (failure != null) {
+                if (cleanupFailure != failure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
             } else {
-                p.deliverException(retExFn == null ? t : (Throwable) retExFn.invoke(args, t));
-                p.releaseResult();
-                throw t;
+                cleanupFailure.printStackTrace();
             }
+        } finally {
+            load.clearLoadMarker();
+            loads.remove(key, load);
+            promise.releaseResult();
         }
+    }
+
+    private Throwable deliverException(RedisPromise promise, ISeq args, Throwable failure) {
+        if (promise.isInvalid()) {
+            return null;
+        }
+        Throwable published;
+        try {
+            published = retExFn == null ? failure : (Throwable) retExFn.invoke(args, failure);
+        } catch (Throwable transformFailure) {
+            if (transformFailure != failure) {
+                transformFailure.addSuppressed(failure);
+            }
+            published = transformFailure;
+        }
+        return promise.deliverException(published) ? published : null;
     }
 
     public Object ifCached(Object conn, Segment segment, Object key) {
@@ -368,7 +369,7 @@ public class Loader {
                 return EntryMeta.unwrap(localLoad.getPromise().getNow());
             }
             Long fadeMs = fadeMs(segment);
-            IPersistentVector entry = s.fetchCachedEntry(conn, cacheName, keysGenerator, key, fadeMs);
+            IPersistentVector entry = s.fetchCachedEntry(conn, keysGenerator, key, fadeMs);
             // car/parse-raw decodes Lua true as 1 and false as nil.
             if (entry.valAt(0) != null) {
                 byte[] raw = (byte[])entry.valAt(1);
@@ -382,7 +383,7 @@ public class Loader {
                     return EntryMeta.unwrap(EntryEnvelope.readEnvelope(raw));
                 }
                 // Unknown / corrupt bytes: drop the key so we don't keep
-                // returning absent forever (§5.4.2 livelock prevention).
+                // returning absent forever.
                 s.delEntry(conn, key);
                 return EntryMeta.absent;
             }
@@ -404,42 +405,22 @@ public class Loader {
     public void invalidateByPred(Object conn, IFn pred) {
         ConcurrentHashMap<Object, Load> m = connMap(conn);
         Iterator<Map.Entry<Object, Load>> iter = m.entrySet().iterator();
-        List<SpecialPromise> promises = new ArrayList<>();
+        List<RedisPromise> promises = new ArrayList<>();
         while(iter.hasNext()) {
             Map.Entry<Object, Load> e = iter.next();
-            if (pred.invoke(e.getKey()) == Boolean.TRUE) {
-                SpecialPromise p = e.getValue().getPromise();
-                iter.remove();
+            if (pred.invoke(e.getKey()) == Boolean.TRUE && m.remove(e.getKey(), e.getValue())) {
+                RedisPromise p = e.getValue().getPromise();
                 p.invalidate();
                 promises.add(p);
             }
         }
-        for(SpecialPromise p : promises) {
+        for(RedisPromise p : promises) {
             p.releaseResult();
         }
     }
 
     public ConcurrentHashMap<Object, ConcurrentHashMap<Object, Load>> getMaint() {
         return maint;
-    }
-
-    public static void addInvalidations(ConcurrentHashMap<Object, ConcurrentHashMap<Object, Load>> maint, Iterable<Object> iterable) {
-        ArrayList<Object> invalidations = new ArrayList<>();
-        for (Object id : iterable) {
-            invalidations.add(id);
-        }
-        for (ConcurrentHashMap<Object, Load> m : maint.values()) {
-            for (Load l : m.values()) {
-                l.getPromise().addInvalidIds(invalidations);
-            }
-        }
-    }
-
-    private long latestTagInvalidation(Object value) {
-        if (value instanceof EntryMeta) {
-            return TagInvalidation.INSTANCE.lastInvalidatedEpoch(((EntryMeta) value).getTagIdents());
-        }
-        return InvalidationClock.NO_INVALIDATION_EPOCH;
     }
 
 }

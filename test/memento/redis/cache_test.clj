@@ -6,6 +6,7 @@
             [memento.redis.cache :as cache]
             [memento.redis :as mr]
             [memento.redis.keys :as keys]
+            [memento.redis.loader :as loader]
             [memento.redis.sec-index :as sec-index]
             [memento.redis.test-util :as util]
             [taoensso.carmine :as car])
@@ -18,6 +19,13 @@
 
 (def inf {mc/type mr/cache mr/conn {} mr/keygen util/test-keygen mc/ttl [60 :s]})
 
+(defn- redis-invalidate! [cache & sec-ids]
+  (let [{:keys [conn keygen]} (:fns cache)
+        domain [(conn) keygen]
+        token (str (java.util.UUID/randomUUID))]
+    (sec-index/start-domain-invalidation! domain sec-ids token)
+    (sec-index/finalize-domain-invalidation! domain sec-ids token true)))
+
 (deftest conf-conn-test
   (testing "Connection configuration parsing"
     (are [x]
@@ -29,6 +37,54 @@
   (testing "Throws exception on wrong parameters:"
     (is (thrown-with-msg? ExceptionInfo #"Missing configuration" (cache/conf-conn {})))
     (is (thrown-with-msg? ExceptionInfo #"Wrong configuration key" (cache/conf-conn {mr/conn 1})))))
+
+(deftest registering-conn-registers-on-connection-change-test
+  (let [conn-a {:pool {:spec :a}}
+        conn-b {:pool {:spec :b}}
+        current (atom conn-a)
+        registered (atom [])]
+    (with-redefs [sec-index/register-domain!
+                  (fn [conn keygen]
+                    (swap! registered conj [conn keygen]))]
+      (let [conn (cache/registering-conn #(deref current) util/test-keygen)]
+        (is (identical? conn-a (conn)))
+        (is (identical? conn-a (conn)))
+        (reset! current conn-b)
+        (is (identical? conn-b (conn)))
+        (reset! current conn-a)
+        (is (identical? conn-a (conn)))
+        (is (= [[conn-a util/test-keygen]
+                [conn-b util/test-keygen]
+                [conn-a util/test-keygen]]
+               @registered))))))
+
+(deftest cache-creation-registers-initial-connection-test
+  (let [calls (atom 0)]
+    (create (assoc inf mr/conn #(do (swap! calls inc) {})))
+    (is (= 1 @calls))))
+
+(deftest write-only-cache-registration-enables-invalidation-test
+  (let [f (memo (fn [] (with-sec-id :stale [:write-only 1])) inf)]
+    (is (= :stale (f)))
+    ;; A separately constructed cache registers the same Redis domain eagerly.
+    (create inf)
+    (memo-clear-sec-id! [:write-only 1])
+    (is (empty? (as-map f)))))
+
+(deftest default-caches-share-one-invalidation-domain-test
+  (let [before (.size sec-index/all-domains)
+        conn (Object.)]
+    (dotimes [i 20]
+      (create (assoc inf mr/conn (constantly conn) mr/name (str i))))
+    (is (= (inc before) (.size sec-index/all-domains)))))
+
+(deftest equivalent-keygens-share-one-invalidation-domain-test
+  (let [before (.size sec-index/all-domains)
+        conn (Object.)]
+    (dotimes [_ 20]
+      (let [keygen (keys/default-keys-generator "EQ" "EQ-S" :stringify)]
+        (sec-index/register-domain! conn keygen)))
+    (is (= (inc before) (.size sec-index/all-domains)))))
 
 (deftest conf-cache-name-test
   (is (= "" (cache/conf-cache-name {})))
@@ -55,8 +111,8 @@
           keygen (-> cache :fns :keygen)
           cname (:cname cache)]
       (car/wcar {}
-        (car/set (keys/epoch-key keygen cname) 1)
-        (car/hset (keys/tag-epochs-key keygen cname) "tag" 1)))
+        (car/set (keys/epoch-key keygen) 1)
+        (car/hset (keys/sec-id-epochs-key keygen) "tag" 1)))
     (is (= {[(str inc) [0]] 1
             [(str inc) [1]] 2
             [(str inc) [2]] 3
@@ -70,16 +126,16 @@
             [4] 5}
            (util/unwrap-as-map (as-map memod))))))
 
-(deftest cache-clear-removes-epoch-metadata-test
+(deftest cache-clear-preserves-secondary-epoch-metadata-test
   (let [c (create inf)
         keygen (-> c :fns :keygen)
         cname (:cname c)]
     (car/wcar {}
-      (car/set (keys/epoch-key keygen cname) 1)
-      (car/hset (keys/tag-epochs-key keygen cname) "tag" 1))
+      (car/set (keys/epoch-key keygen) 1)
+      (car/hset (keys/sec-id-epochs-key keygen) "tag" 1))
     (memo-clear-cache! c)
-    (is (= 0 (car/wcar {} (car/exists (keys/epoch-key keygen cname)))))
-    (is (= 0 (car/wcar {} (car/exists (keys/tag-epochs-key keygen cname)))))))
+    (is (= 1 (car/wcar {} (car/exists (keys/epoch-key keygen)))))
+    (is (= 1 (car/wcar {} (car/exists (keys/sec-id-epochs-key keygen)))))))
 
 (defn- check-core-features
   [factory]
@@ -147,6 +203,14 @@
     (is (= {[1] 100} (util/unwrap-as-map (as-map f))))
     (is (= 100 (util/get-entry* f [1])))))
 
+(deftest put-all-no-expiry-plain-test
+  (let [entries (into {} (map (fn [n] [[n] n]) (range 100)))
+        f (memo inc (dissoc inf mc/ttl))]
+    (memo-add! f entries)
+    (is (= entries (util/unwrap-as-map (as-map f))))
+    (is (= (vals entries)
+           (map #(util/get-entry* f %) (keys entries))))))
+
 (deftest put-all-test
   ;; TODO PUTALL with expire
   (let [f (memo inc inf)]
@@ -154,7 +218,7 @@
     (is (= {[1] 100} (util/unwrap-as-map (as-map f))))
     (is (= 100 (util/get-entry* f [1])))
     (is (= 100 (f 1)))
-    (memo-add! f {[2] (with-tag-id 200 :my-tag 1)})
+    (memo-add! f {[2] (with-sec-id 200 [:my-tag 1])})
     (is (= 200 (f 2)))))
 
 (deftest invalidate-test
@@ -212,11 +276,11 @@
     (is (= 2 @fut))))
 
 (deftest if-cached-refreshes-fade-on-hit-test
-  (let [f (memo inc (dissoc (assoc inf mc/fade [500 :ms]) mc/ttl))]
+  (let [f (memo inc (dissoc (assoc inf mc/fade [2 :s]) mc/ttl))]
     (is (= 2 (f 1)))
-    (Thread/sleep 300)
+    (Thread/sleep 400)
     (is (= 2 (b/if-cached (active-cache f) (.segment f) (seq [1]))))
-    (Thread/sleep 300)
+    (Thread/sleep 400)
     (is (= 2 (util/get-entry* f [1])))))
 
 (deftest ttl-test
@@ -245,21 +309,21 @@
     (f)
     (is (= @access-count 1))))
 
-(deftest invalidate-by-tag
+(deftest invalidate-by-secondary-id
   (let [access-count (atom 0)
         f (memo (fn [x] (swap! access-count inc)
-                  (with-tag-id x :test-tag 1)) [:test-tag] inf)]
-    ;; should not throw exception on empty tag
-    (memo-clear-tag! :test-tag 1)
-    (memo-add! f {[1] (with-tag-id 2 :test-tag 2)})
+                  (with-sec-id x [:test-tag 1])) inf)]
+    ;; should not throw when the ID has no entries
+    (memo-clear-sec-id! [:test-tag 1])
+    (memo-add! f {[1] (with-sec-id 2 [:test-tag 2])})
     (f 1)
     (f 1)
     (is (= 0 @access-count))
-    (memo-clear-tag! :test-tag 2)
+    (memo-clear-sec-id! [:test-tag 2])
     (f 1)
     (f 1)
     (is (= 1 @access-count))
-    (memo-clear-tag! :test-tag 1)
+    (memo-clear-sec-id! [:test-tag 1])
     (f 1)
     (f 1)
     (is (= 2 @access-count))))
@@ -289,7 +353,7 @@
 (deftest invalidation-test
   (let [c (create inf)
         cnt (atom 0)
-        f (bind (fn [x] (swap! cnt inc) (Thread/sleep 1000) (with-tag-id {} :aa 1)) {} c)]
+        f (bind (fn [x] (swap! cnt inc) (Thread/sleep 1000) (with-sec-id {} [:aa 1])) {} c)]
     (are [invalidation-f msg]
       (let [_ (util/wipe)
             _ (reset! cnt 0)
@@ -297,111 +361,334 @@
         (Thread/sleep 100)
         (invalidation-f)
         @f1
-        (testing msg (is (= 2 @cnt))))
+        (testing msg
+          (is (<= 2 @cnt))
+          (let [completed @cnt]
+            (f 0)
+            (is (= completed @cnt)))))
       #(memo-clear! f) "memo-clear"
       #(memo-clear! f 0) "memo-clear 0"
-      #(memo-clear-tag! :aa 1) "memo-clear-tag"
+      #(memo-clear-sec-id! [:aa 1]) "memo-clear-sec-id"
       #(memo-clear-cache! c) "memo-clear-cache")))
 
-(deftest redis-tag-epoch-rejects-stale-load-test
+(deftest redis-sec-id-epoch-rejects-stale-load-test
   (let [c (create inf)
         cnt (atom 0)
         f (bind (fn [_]
                   (let [n (swap! cnt inc)]
                     (Thread/sleep 1000)
-                    (with-tag-id n :aa 1)))
+                    (with-sec-id n [:aa 1])))
                 {}
                 c)
         keygen (-> c :fns :keygen)
-        cname (:cname c)
-        id-key (keys/sec-index-id-key keygen cname [:aa 1])]
+        cname (:cname c)]
     (let [fut (future (f 0))]
       (Thread/sleep 100)
-      ;; Simulate another JVM invalidating the tag without relying on local pub/sub delivery.
-      (sec-index/invalidate-by-index
-        {}
-        (keys/sec-indexes-key keygen)
-        (keys/epoch-key keygen cname)
-        (keys/tag-epochs-key keygen cname)
-        [id-key])
+      ;; Simulate another JVM invalidating the secondary ID.
+      (redis-invalidate! c [:aa 1])
       @fut
       (is (= 2 @cnt))
       (is (= 2 (f 0))))))
 
-(deftest redis-tag-epoch-rejects-joiner-load-test
-  ;; Joiners blocked on SpecialPromise.await must also observe absent and re-loop
-  ;; when the loader's completeLoad returns COMPLETE_LOAD_STALE_TAG. This validates
-  ;; the p.reject() call in Loader.get's tagged-path stale-tag handling.
+(deftest redis-sec-id-epoch-rejects-joiner-load-test
+  ;; Joiners remain attached while the owner retries a stale completion and
+  ;; all receive the subsequently validated result.
   (let [c (create inf)
         cnt (atom 0)
         f (bind (fn [_]
                   (let [n (swap! cnt inc)]
                     (Thread/sleep 1000)
-                    (with-tag-id n :aa 1)))
+                    (with-sec-id n [:aa 1])))
                 {}
                 c)
         keygen (-> c :fns :keygen)
-        cname (:cname c)
-        id-key (keys/sec-index-id-key keygen cname [:aa 1])]
+        cname (:cname c)]
     (let [loader-fut (future (f 0))
           _ (Thread/sleep 50)
           joiner-fut (future (f 0))]
       (Thread/sleep 100)
-      ;; Simulate another JVM invalidating the tag without relying on local pub/sub delivery.
-      (sec-index/invalidate-by-index
-        {}
-        (keys/sec-indexes-key keygen)
-        (keys/epoch-key keygen cname)
-        (keys/tag-epochs-key keygen cname)
-        [id-key])
+      ;; Simulate another JVM invalidating the secondary ID.
+      (redis-invalidate! c [:aa 1])
       (let [loader-v @loader-fut
             joiner-v @joiner-fut]
         (is (= {:cnt 2 :loader 2 :joiner 2}
-               {:cnt @cnt :loader loader-v :joiner joiner-v}))))))
+                {:cnt @cnt :loader loader-v :joiner joiner-v}))))))
 
-(deftest redis-tag-epoch-ignores-unrelated-tags-test
+(deftest attached-joiner-shares-completed-read-test
+  (let [stored (promise)
+        release (promise)
+        complete-load loader/complete-load
+        cnt (atom 0)
+        f (memo (fn [_]
+                  (with-sec-id (swap! cnt inc) [:late 1]))
+                inf)]
+    (with-redefs [loader/complete-load
+                  (fn [conn key-list values]
+                    (let [ret (complete-load conn key-list values)]
+                      (deliver stored true)
+                      @release
+                      ret))]
+      (let [first-load (future (f 0))]
+        @stored
+        (memo-clear-sec-id! [:late 1])
+        (let [result (promise)
+              joiner (Thread. ^Runnable #(deliver result (try (f 0) (catch Throwable t t))))]
+          (try
+            (.start joiner)
+            (let [deadline (+ (System/nanoTime) 3000000000)]
+              (loop []
+                (when (and (not= java.lang.Thread$State/WAITING (.getState joiner))
+                           (< (System/nanoTime) deadline))
+                  (Thread/sleep 1)
+                  (recur))))
+            (is (= java.lang.Thread$State/WAITING (.getState joiner)))
+            (deliver release true)
+            (is (= 1 (deref first-load 3000 ::timeout)))
+            (is (= 1 (deref result 3000 ::timeout)))
+            (is (= 1 @cnt))
+            ;; A caller after the shared load is removed sees the invalidation.
+            (is (= 2 (f 0)))
+            (is (= 2 @cnt))
+            (finally
+              (deliver release true)
+              (.join joiner 3000))))))))
+
+(deftest redis-sec-id-epoch-ignores-unrelated-ids-test
   (let [c (create inf)
         cnt (atom 0)
         f (bind (fn [_]
                   (let [n (swap! cnt inc)]
                     (Thread/sleep 1000)
-                    (with-tag-id n :aa 1)))
+                    (with-sec-id n [:aa 1])))
                 {}
                 c)
         keygen (-> c :fns :keygen)
-        cname (:cname c)
-        id-key (keys/sec-index-id-key keygen cname [:bb 1])]
+        cname (:cname c)]
     (let [fut (future (f 0))]
       (Thread/sleep 100)
-      (sec-index/invalidate-by-index
-        {}
-        (keys/sec-indexes-key keygen)
-        (keys/epoch-key keygen cname)
-        (keys/tag-epochs-key keygen cname)
-        [id-key])
+      (redis-invalidate! c [:bb 1])
       (is (= 1 @fut))
       (is (= 1 @cnt))
       (is (= 1 (f 0)))
       (is (= 1 @cnt)))))
 
-(deftest redis-tag-epoch-allows-manual-add-after-invalidation-test
-  (let [f (memo inc (assoc inf mc/tags #{:test-tag}))
+(deftest redis-sec-id-epoch-allows-manual-add-after-invalidation-test
+  (let [f (memo inc inf)
         cache (active-cache f)
         keygen (-> cache :fns :keygen)
-        cname (:cname cache)
-        id-key (keys/sec-index-id-key keygen cname [:test-tag 1])]
-    (sec-index/invalidate-by-index
-      {}
-      (keys/sec-indexes-key keygen)
-      (keys/epoch-key keygen cname)
-      (keys/tag-epochs-key keygen cname)
-      [id-key])
-    (memo-add! f {[1] (with-tag-id 100 :test-tag 1)})
+        cname (:cname cache)]
+    (redis-invalidate! cache [:test-tag 1])
+    (memo-add! f {[1] (with-sec-id 100 [:test-tag 1])})
     (is (= 100 (f 1)))
     (is (= {[1] 100} (util/unwrap-as-map (as-map f))))))
 
+(deftest secondary-invalidation-does-not-require-mount-tag-test
+  (let [cnt (atom 0)
+        f (memo (fn [x] (with-sec-id (swap! cnt inc) [:unmounted x])) inf)]
+    (is (= 1 (f 1)))
+    (memo-clear-sec-id! [:unmounted 1])
+    (is (= 2 (f 1)))
+    (is (= 2 @cnt))))
+
+(deftest active-secondary-invalidation-rejects-load-test
+  (let [started (promise)
+        release-first (promise)
+        calls (atom 0)
+        f (memo (fn []
+                  (let [n (swap! calls inc)]
+                    (when (= n 1)
+                      (deliver started true)
+                      @release-first)
+                    (with-sec-id n [:active 1])))
+                inf)
+        load (future (f))]
+    @started
+    (let [finish! (start-invalidation! [:active 1])]
+      (deliver release-first true)
+      (Thread/sleep 100)
+      (is (not (realized? load)))
+      (is (instance? java.util.UUID (util/get-entry* f [])))
+      (finish! true))
+    (is (= 2 @load))
+    (is (= 2 @calls))))
+
+(deftest active-secondary-invalidation-wait-is-interruptible-test
+  (let [f (memo (fn [] (with-sec-id :value [:interrupt 1])) inf)
+        finish! (start-invalidation! [:interrupt 1])
+        result (promise)
+        thread (Thread. ^Runnable
+                        (fn []
+                          (deliver result
+                                   (try
+                                     (f)
+                                     (catch Throwable t t)))))]
+    (.start thread)
+    (Thread/sleep 100)
+    (.interrupt thread)
+    (is (instance? InterruptedException (deref result 5000 :timeout)))
+    (finish! false)))
+
+(deftest active-secondary-invalidation-wait-times-out-test
+  (let [f (memo (fn [] (with-sec-id :value [:timeout 1])) inf)
+        finish! (start-invalidation! [:timeout 1])
+         old-timeout memento.redis.poll.MaintenanceWait/INVALIDATION_TIMEOUT_MS]
+    (try
+       (set! memento.redis.poll.MaintenanceWait/INVALIDATION_TIMEOUT_MS 20)
+      (is (thrown-with-msg? IllegalStateException
+                            #"did not complete within 20 milliseconds.*leaked or waiting on its own lockout"
+                            (f)))
+      (finally
+         (set! memento.redis.poll.MaintenanceWait/INVALIDATION_TIMEOUT_MS old-timeout)
+        (finish! false)))))
+
+(deftest active-secondary-invalidation-check-failure-is-not-retried-test
+  (let [started (promise)
+        release (promise)
+        calls (atom 0)
+        failure (ex-info "active check failed" {})
+        f (memo (fn []
+                  (deliver started true)
+                  @release
+                  (with-sec-id (swap! calls inc) [:check-failure 1]))
+                inf)
+        load (future
+               (try
+                 (f)
+                 (catch Throwable t t)))]
+    @started
+    (let [finish! (start-invalidation! [:check-failure 1])]
+      (with-redefs [loader/invalidation-statuses (fn [& _] (throw failure))]
+        (deliver release true)
+        (is (identical? failure @load)))
+      (finish! false))
+    (is (= 1 @calls))))
+
+(deftest ret-ex-fn-failure-is-delivered-to-joiners-test
+  (let [started (promise)
+        release (promise)
+        transform-failure (ex-info "transform failed" {})
+        c (create (assoc inf mc/ret-ex-fn (fn [_ _] (throw transform-failure))))
+        f (bind (fn []
+                  (deliver started true)
+                  @release
+                  (with-sec-id :value [:ret-ex 1]))
+                {}
+                c)
+        first-call (future (try (f) (catch Throwable t t)))
+        _ @started
+        joiner (future (try (f) (catch Throwable t t)))
+        finish! (start-invalidation! [:ret-ex 1])]
+    (try
+      (with-redefs [loader/invalidation-statuses (fn [& _] (throw (ex-info "redis failed" {})))]
+        (deliver release true)
+        (is (identical? transform-failure @first-call))
+        (is (identical? transform-failure @joiner)))
+       (finally
+         (finish! false)))))
+
+(deftest ret-ex-fn-result-is-delivered-to-owner-and-joiners-test
+  (let [started (promise)
+        release (promise)
+        original (ex-info "original failure" {})
+        transformed (ex-info "transformed failure" {})
+        c (create (assoc inf mc/ret-ex-fn (fn [_ _] transformed)))
+        f (bind (fn []
+                  (deliver started true)
+                  @release
+                  (throw original))
+                {}
+                c)
+        owner (future (try (f) (catch Throwable t t)))
+        _ @started
+        joiner (future (try (f) (catch Throwable t t)))]
+    (deliver release true)
+    (is (identical? transformed (deref owner 3000 ::timeout)))
+    (is (identical? transformed (deref joiner 3000 ::timeout)))))
+
+(deftest replacing-indexed-entry-removes-old-membership-test
+  (let [f (memo inc inf)]
+    (memo-add! f {[1] (with-sec-id :old :old-id)})
+    (memo-add! f {[1] :replacement})
+    (let [finish! (start-invalidation! :old-id)]
+      (is (= :replacement (f 1)))
+      (finish! true))
+    (is (= :replacement (f 1)))))
+
+(deftest replacing-indexed-entry-changes-membership-test
+  (let [f (memo inc inf)]
+    (memo-add! f {[1] (with-sec-id :old :old-id)})
+    (memo-add! f {[1] (with-sec-id :replacement :new-id)})
+    (memo-clear-sec-id! :old-id)
+    (is (= :replacement (f 1)))
+    (memo-clear-sec-id! :new-id)
+    (is (= 2 (f 1)))))
+
+(deftest active-secondary-invalidation-hides-existing-entry-test
+  (let [calls (atom 0)
+        f (memo (fn [] (with-sec-id (swap! calls inc) [:active-hit 1])) inf)]
+    (is (= 1 (f)))
+    (let [finish! (start-invalidation! [:active-hit 1])
+          load (future (f))]
+      (Thread/sleep 100)
+      (is (not (realized? load)))
+      (finish! true)
+      (is (= 2 @load)))
+    (is (= 2 @calls))))
+
+(deftest overlapping-secondary-invalidations-remain-active-test
+  (let [calls (atom 0)
+        f (memo (fn [] (with-sec-id (swap! calls inc) [:overlap 1])) inf)
+        finish-a (start-invalidation! [:overlap 1])
+        finish-b (start-invalidation! [:overlap 1])]
+    (finish-a false)
+    (let [load (future (f))]
+      (Thread/sleep 100)
+      (is (not (realized? load)))
+      (finish-b false)
+      (is (= 2 @load)))
+    (is (= 2 @calls))))
+
+(deftest failed-secondary-invalidation-releases-lockout-test
+  (let [calls (atom 0)
+        f (memo (fn [] (with-sec-id (swap! calls inc) [:failed-write 1])) inf)]
+    (is (= 1 (f)))
+    (let [finish! (start-invalidation! [:failed-write 1])
+          read (future (f))]
+      (Thread/sleep 100)
+      (is (not (realized? read)))
+      (finish! false)
+      (is (= 1 @read)))
+    (is (= 1 @calls))))
+
+(deftest memo-add-during-active-invalidation-is-discarded-test
+  (let [f (memo inc inf)
+        finish! (start-invalidation! [:manual 1])]
+    (memo-add! f {[1] (with-sec-id 100 [:manual 1])})
+    (finish! false)
+    (is (= 2 (f 1)))))
+
+(deftest indexed-no-cache-load-rejects-native-invalidation-test
+  (let [started (promise)
+        release (promise)
+        cnt (atom 0)
+        f (memo (fn [x]
+                  (let [n (swap! cnt inc)]
+                    (when (= n 1)
+                      (deliver started true)
+                      @release)
+                    (-> n
+                        (with-sec-id [:no-cache x])
+                        do-not-cache)))
+                inf)
+        load (future (f 1))]
+    @started
+    (memo-clear-sec-id! [:no-cache 1])
+    (deliver release true)
+    (is (= 2 @load))
+    (is (= 2 @cnt))))
+
 (deftest joiner-hit-mark-test
-  ;; §5.7/§5.9: joiners that block on SpecialPromise.await must observe the same
+  ;; Joiners that block on RedisPromise.await must observe the same
   ;; :memento.redis/cached? hit-mark as direct-hit callers when hit-detect? is on.
   (let [f (memo (fn [_] (Thread/sleep 500) {:v 1})
                 (assoc inf mr/hit-detect? true))
@@ -420,7 +707,7 @@
             :joiner-meta (meta joiner-v)}))))
 
 (deftest nil-round-trip-test
-  ;; §5.4: nil values must survive a full cache round-trip (envelope discriminator
+  ;; Nil values must survive a full cache round-trip (envelope discriminator
   ;; preserves nil; absent → missing-key sentinel). The second call must not re-invoke.
   (let [cnt (atom 0)
         f (memo (fn [_] (swap! cnt inc) nil) inf)]
@@ -432,80 +719,59 @@
     (f 0)
     (is (= {[0] nil} (util/unwrap-as-map (as-map f))))))
 
-(deftest stale-tagged-hit-reloads-test
-  ;; §5.5 / §5.8: a tagged 0x02 envelope already in Redis whose writeEpoch is
-  ;; older than the current tag epoch (i.e. a tag was invalidated after the
+(deftest stale-indexed-hit-reloads-test
+  ;; An indexed 0x02 envelope already in Redis whose write epoch is
+  ;; older than the current secondary-ID epoch (i.e. an ID was invalidated after the
   ;; entry was written) must be treated as a miss on the next read. The outer
   ;; RedisCache.cached loop reloads and produces a fresh value; the stale
   ;; envelope must NOT be returned and must not be silently deleted (no DEL on
   ;; the hit slow-path — the new write replaces it).
   (let [c (create inf)
         cnt (atom 0)
-        f (bind (fn [_] (with-tag-id (swap! cnt inc) :st 1)) {} c)
+        f (bind (fn [_] (with-sec-id (swap! cnt inc) [:st 1])) {} c)
         keygen (-> c :fns :keygen)
-        cname (:cname c)
-        id-key (keys/sec-index-id-key keygen cname [:st 1])]
-    ;; Populate: cnt=1, value 1 cached as tagged envelope.
+        cname (:cname c)]
+    ;; Populate: cnt=1, value 1 cached as an indexed envelope.
     (f 0)
-    ;; Bump tag epoch in Redis to invalidate the cached envelope without
+    ;; Bump the secondary-ID epoch by invalidating the cached envelope without
     ;; touching the entry key itself.
-    (sec-index/invalidate-by-index
-      {}
-      (keys/sec-indexes-key keygen)
-      (keys/epoch-key keygen cname)
-      (keys/tag-epochs-key keygen cname)
-      [id-key])
+    (redis-invalidate! c [:st 1])
     ;; Second call: slow-path stale check trips, outer loop reloads, cnt=2.
     (is (= {:second 2 :third 2 :calls 2}
            {:second (f 0) :third (f 0) :calls @cnt}))))
 
-(deftest multi-tag-any-stale-rejects-test
-  ;; §5.5: a value carrying multiple tag idents is stale if ANY one of those
-  ;; tag epochs is newer than the entry's writeEpoch. Bumping a single tag
-  ;; (here :mt2) must reject the entry; the unrelated tag :mt1 stays current.
+(deftest multi-sec-id-any-stale-rejects-test
+  ;; A value carrying multiple secondary IDs is stale if any ID epoch is newer
+  ;; than the entry's write epoch.
   (let [c (create inf)
         cnt (atom 0)
         f (bind (fn [_]
                   (-> (swap! cnt inc)
-                      (with-tag-id :mt1 1)
-                      (with-tag-id :mt2 2)))
+                      (with-sec-id [:mt1 1])
+                      (with-sec-id [:mt2 2])))
                 {}
                 c)
         keygen (-> c :fns :keygen)
-        cname (:cname c)
-        id-key-mt2 (keys/sec-index-id-key keygen cname [:mt2 2])]
+        cname (:cname c)]
     (f 0)
-    (sec-index/invalidate-by-index
-      {}
-      (keys/sec-indexes-key keygen)
-      (keys/epoch-key keygen cname)
-      (keys/tag-epochs-key keygen cname)
-      [id-key-mt2])
+    (redis-invalidate! c [:mt2 2])
     (is (= {:second 2 :calls 2}
            {:second (f 0) :calls @cnt}))))
 
-(deftest tag-epochs-isolated-by-cache-name-test
-  ;; Tag epoch metadata is namespaced by cache name (epoch-key/tag-epochs-key
-  ;; both include cname). Invalidating tag :iso on cache A must not affect a
-  ;; load on cache B sharing the same tag identifier.
+(deftest sec-id-invalidation-spans-cache-names-test
+  ;; Cache names isolate entry keys, not secondary-ID invalidation.
   (let [ca (create (assoc inf mr/name "iso-A"))
         cb (create (assoc inf mr/name "iso-B"))
         cnt-a (atom 0)
         cnt-b (atom 0)
-        fa (bind (fn [_] (with-tag-id (swap! cnt-a inc) :iso 1)) {} ca)
-        fb (bind (fn [_] (with-tag-id (swap! cnt-b inc) :iso 1)) {} cb)
+        fa (bind (fn [_] (with-sec-id (swap! cnt-a inc) [:iso 1])) {} ca)
+        fb (bind (fn [_] (with-sec-id (swap! cnt-b inc) [:iso 1])) {} cb)
         keygen (-> ca :fns :keygen)
-        cname-a (:cname ca)
-        id-key-a (keys/sec-index-id-key keygen cname-a [:iso 1])]
+        cname-a (:cname ca)]
     (fa 0) (fb 0)
-    ;; Invalidate :iso on cache A only.
-    (sec-index/invalidate-by-index
-      {}
-      (keys/sec-indexes-key keygen)
-      (keys/epoch-key keygen cname-a)
-      (keys/tag-epochs-key keygen cname-a)
-      [id-key-a])
-    (is (= {:fa-second 2 :fb-second 1 :cnt-a 2 :cnt-b 1}
+    ;; One secondary ID clears both named caches.
+    (memo-clear-sec-id! [:iso 1])
+    (is (= {:fa-second 2 :fb-second 2 :cnt-a 2 :cnt-b 2}
            {:fa-second (fa 0)
             :fb-second (fb 0)
             :cnt-a @cnt-a

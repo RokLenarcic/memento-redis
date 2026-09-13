@@ -112,12 +112,18 @@
     "A concrete key for an entry. Segment is memento.base.Segment.")
   (entry-key? [this cache-name k]
     "Returns true if key is a concrete cache entry key.")
-  (epoch-key [this cache-name]
-    "Key for the cache-wide Redis invalidation epoch.")
-  (tag-epochs-key [this cache-name]
-    "Key for the hash of tag id -> latest Redis invalidation epoch.")
-  (sec-index-id-key [this cache-name id]
+  (epoch-key [this]
+    "Key for the Redis secondary-invalidation epoch.")
+  (sec-id-epochs-key [this]
+    "Key for the hash of secondary index key -> latest invalidation epoch.")
+  (active-invalidation-records-key [this]
+     "Key for the set of active invalidation record keys.")
+  (active-invalidation-key [this token]
+    "Key for one leased active invalidation record.")
+  (sec-index-id-key [this id]
     "ID for the SET that houses all the keys that get invalidated by id.")
+  (entry-sec-index-key [this entry-key]
+    "ID for the hash that maps an entry to its current secondary indexes.")
   (sec-indexes-key [this]
     "ID for the SET that houses all base keys of secondary indexes.")
   (base-wildcard-keys [this]
@@ -151,14 +157,20 @@
           (and (= prefix memento-space-prefix)
                (= n cache-name)
                (= 4 (count k)))))
-      (epoch-key [this cache-name]
-        (list memento-space-prefix cache-name "e"))
-      (tag-epochs-key [this cache-name]
-        (list memento-space-prefix cache-name "t"))
-      (sec-index-id-key [this cache-name id]
-        (list memento-secondary-index-prefix cache-name id))
+      (epoch-key [this]
+        (list memento-secondary-index-prefix "e" nil))
+      (sec-id-epochs-key [this]
+        (list memento-secondary-index-prefix "t" nil))
+       (active-invalidation-records-key [this]
+         (list memento-secondary-index-prefix "a" nil))
+      (active-invalidation-key [this token]
+        (list memento-secondary-index-prefix "a" token))
+      (sec-index-id-key [this id]
+        (list memento-secondary-index-prefix "i" id))
+      (entry-sec-index-key [this entry-key]
+        (list memento-secondary-index-prefix "r" entry-key))
       (sec-indexes-key [this]
-        (list memento-secondary-index-prefix nil))
+        (list memento-secondary-index-prefix "i"))
       (base-wildcard-keys [this]
         [(wildcard (list memento-space-prefix))
          (wildcard (list memento-secondary-index-prefix))]))))

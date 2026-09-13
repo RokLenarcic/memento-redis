@@ -4,6 +4,17 @@ Memento cache backed by Redis. The underlying library is Carmine (refer to their
 
 Offers **guarantees that a cache entry is calculated only once even if using multiple JVMs**.
 
+Memento Redis requires a writable Redis primary. Some read paths perform lazy cleanup of expired
+coordination records, so read-only replicas are not supported as cache connections.
+
+## Upgrade Note: 3.0.x Rebuilds Secondary Indexes
+
+Memento Redis 3.0 changes secondary-index metadata from cache-name-scoped keys to one index per
+Redis connection and key generator, and adds per-entry reverse-index records. Before upgrading,
+clear existing Memento Redis entries with
+`memento.redis/nuke!!`; otherwise entries indexed by 2.x metadata cannot be invalidated through the
+new global secondary index. Do not run 2.x and 3.0 writers against the same keyspace concurrently.
+
 ## ⚠ Upgrade Note: 2.0.x Changes the Redis Wire Format
 
 `memento-redis 2.0.x` changes the Redis wire format used for cache entries,
@@ -36,6 +47,7 @@ Memento version compatibility
 
 | Memento | Memento Redis |
 |---------|---------------|
+| 3.0.x   | 3.0.x         |
 | 2.1.x   | 2.0.x         |
 | 2.0.x   | 1.0.x         |
 | 1.4.x   | 0.5.x         |
@@ -43,6 +55,45 @@ Memento version compatibility
 | 1.2.x   | 0.3.x         |
 | 1.1.x   | 0.2.x         |
 | 1.0.x   | 0.1.x         |
+
+Memento 3 uses arbitrary secondary IDs instead of tag pairs:
+
+```clojure
+;; Associate a cached result with a secondary ID.
+(m/with-sec-id result [:user user-id])
+
+;; Keep overlapping loads out of the interval around a write.
+(m/with-invalidation [[:user user-id]]
+  (db/update-user! user-id changes))
+```
+
+Redis stores active invalidation records with a short lease and refreshes them while the
+originating process is alive. This coordinates the lockout across JVMs without another client
+roundtrip on cache hits. Configure the lease with the
+`memento.redis.active_invalidation_fade` system property (seconds, default `5`) and the polling
+interval with `memento.redis.invalidation_poll` (milliseconds, default `40`). The maintenance daemon
+batches invalidation checks across waiting loads by Redis connection and secondary-index namespace;
+loader threads wait locally rather than polling Redis individually. Checks run on daemon ticks, so
+their cadence is also limited by `memento.redis.daemon_interval`. Invalidation waits are interruptible
+and retain their diagnostic timeout configured by `memento.redis.invalidation_wait_timeout`
+(milliseconds, default `60000`, or 60 seconds). Foreign-load waits are also interruptible but have
+no added timeout. Invalidation is centralized per domain, without Pub/Sub or invalidation count maps.
+
+Each local `Load` uses a `MaintenanceWait` subclass: `MaintenanceWait.ForeignLoad` for another
+Redis loader, `MaintenanceWait.InvalidationRecord` for an active invalidation found by a read, or
+`MaintenanceWait.SecondaryIds` for invalidation blocking completion. Maintenance polls status
+only, never transfers cached values, and only notifies the same waiting owner; it does not remove
+loads or complete/reject their result promises. After a notification, that owner retries the full
+`fetch.lua` path on the same `Load`, while local joiners continue awaiting its final `RedisPromise`
+result. Every fetch attempt uses a fresh claim token.
+Marker refresh includes only non-null candidate/owned markers and extends the lease only when the
+Redis marker still equals that token; foreign markers are never refreshed by waiters.
+
+A successful result is linearized at the Redis fetch that returns it or at successful load
+completion. Callers already attached to the local load share that result, even if Redis invalidation
+happens before they receive it; they do not all reread after successful loading or polling.
+Fresh calls after the load is removed reread Redis. See
+[Secondary-Index Invalidation](doc/secondary-index-invalidation.md) for the protocol details.
 
 ## Dependency
 
@@ -212,6 +263,12 @@ or some combination of the above.
 You can write an entirely custom strategy for naming Redis keys for your cache entries. You need to implement
 `memento.redis.keys/KeysGenerator` protocol and provide such object to your cache via setting `:memento.redis/keygen`.
 
+Memento Redis 3 adds `active-invalidation-records-key`, `active-invalidation-key`, and
+`entry-sec-index-key` to this protocol for distributed invalidation lockout and reverse-index cleanup.
+Secondary indexes and active records are shared across cache names for one connection and key
+generator; cache names isolate entry keys and cache-level clearing only. Custom generators must
+provide collision-free implementations, and metadata keys must not satisfy `entry-key?`.
+
 If you do so, everything described above doesn't apply, but I still suggest you take a look at the existing implementation
 of the default KeysGenerator.
 
@@ -254,8 +311,9 @@ make JVM shutdown promptly.
 
 ## Customizing Daemon thread intervals
 
-Memento has a thread that maintains JVM local state by polling Redis. This is so the loads done by other instances
-can be finalized, locks maintained and secondary index maintained.
+Memento has a thread that maintains JVM local state by polling Redis. It notifies owners waiting on
+foreign loads or invalidation, refreshes owned leases, and maintains secondary indexes. Only loader
+owners finalize local result promises.
 
 1. Every 40ms Redis is checked for any foreign loads that this instance is waiting on. This can be adjusted by
 system property `memento.redis.daemon_interval`.

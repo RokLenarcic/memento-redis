@@ -9,9 +9,9 @@
     [memento.redis.util :as util]
     [taoensso.carmine :as car])
   (:import (clojure.lang IDeref)
-            (memento.base EntryMeta ICache Segment)
-            (memento.redis EntryEnvelope)
-            (memento.redis.poll Loader)))
+           (memento.base EntryMeta ICache Segment)
+           (memento.redis EntryEnvelope)
+           (memento.redis.poll Loader)))
 
 (defrecord RedisCache [conf fns cname ^Loader lookup]
   ICache
@@ -37,17 +37,13 @@
           k (key-fn segment args)]
       ;; Order matters: signal the in-JVM promise FIRST, then delete from Redis.
       ;;
-      ;; Memento's ICache.invalidate(Segment, ISeq) contract reads "remove from primary
-      ;; map before signalling the promise" — that ordering is calibrated for Caffeine,
-      ;; whose delegate map's atomic CAS makes the removal interlock with the loader's
-      ;; subsequent deliver. Redis has no such interlock: a plain `del k` cannot stop an
-      ;; in-flight loader from re-`set`-ting k via finish-load.lua a moment later.
+      ;; Redis has no local map CAS that can interlock invalidation with publication.
+      ;; Removing the local Load and invalidating its promise first ensures same-JVM
+      ;; joiners wake with absent rather than observing the discarded result.
       ;;
-      ;; What does stop the loader here is `SpecialPromise.invalidate()`, which clobbers
-      ;; the promise result to absent. The loader's deliver() then returns false, sending
-      ;; it down the abandonLoad branch (no Redis write). So signalling first guarantees
-      ;; that any loader running concurrently abandons its write; the subsequent `del k`
-      ;; cleans up whatever stale value was there before this invalidation began.
+      ;; The subsequent Redis DEL removes either the old value or this JVM's load marker.
+      ;; An interrupt-aware loader abandons immediately; one that continues cannot publish
+      ;; because finish-load.lua atomically requires its marker to still be present.
       ;;
       ;; The narrow window where a fresh caller enters between (A) and (B) and reads the
       ;; pre-invalidation Redis value is intrinsic to non-atomic read+invalidate flows
@@ -60,16 +56,6 @@
           c (conn)]
       (.invalidateByPred lookup c #(keys/cache-key? keygen cname %))
       (util/del-keys-by-pattern c (keys/cache-wildcard-key keygen cname))
-      this))
-  (invalidateIds [this ids]
-    (let [{:keys [conn keygen]} fns]
-      (Loader/addInvalidations (.getMaint lookup) ids)
-      (sec-index/invalidate-by-index
-        (conn)
-        (keys/sec-indexes-key keygen)
-        (keys/epoch-key keygen cname)
-        (keys/tag-epochs-key keygen cname)
-        (mapv #(keys/sec-index-id-key keygen cname %) ids))
       this))
   (addEntries [this segment args-to-vals]
     (when (seq args-to-vals)
@@ -96,6 +82,10 @@
 (defn conf-cache-name [conf]
   (:memento.redis/name conf ""))
 
+(def default-keygens
+  {:stringify (keys/default-keys-generator "M^" "MS^" :stringify)
+   :empty (keys/default-keys-generator "M^" "MS^" :empty)})
+
 (defn conf-conn [conf]
   (let [c (:memento.redis/conn conf)]
     (cond
@@ -114,7 +104,7 @@
       (throw (ex-info "Wrong configuration key: Keygen value is not one of the supported types"
                       {:key :memento.redis/keygen
                        :val kg})))
-    (keys/default-keys-generator "M^" "MS^" (:memento.redis/anon-key conf :stringify))))
+    (get default-keygens (:memento.redis/anon-key conf :stringify))))
 
 (defn conf-key-fn [kg conf]
   (let [cache-name (conf-cache-name conf)]
@@ -124,9 +114,19 @@
       (fn [^Segment segment args]
         (keys/entry-key kg cache-name segment ((.getKeyFn segment) (seq args)))))))
 
+(defn registering-conn [conn keygen]
+  (let [unset (Object.)
+        last-conn (volatile! unset)]
+    (fn []
+      (let [current (conn)]
+        (when-not (identical? current @last-conn)
+          (sec-index/register-domain! current keygen)
+          (vreset! last-conn current))
+        current))))
+
 (defn functions [conf]
   (let [kg (conf-keygen conf)]
-    {:conn (conf-conn conf)
+    {:conn (registering-conn (conf-conn conf) kg)
      :key-fn (conf-key-fn kg conf)
      :ret-fn (mc/ret-fn conf)
      :keygen kg}))
@@ -152,5 +152,14 @@
                 (functions conf)
                 (conf-cache-name conf)
                 nil)]
+    ;; Register eagerly so a process that only performs invalidation still knows
+    ;; which Redis domain to clear. The resolver continues registering rotations.
+    ((-> cache :fns :conn))
     (deref daemon/daemon-thread)
     (assoc cache :lookup (loader/for-conf conf (-> cache :fns :keygen)))))
+
+(defmethod b/start-secondary-invalidation! :memento.redis/cache [_ ids]
+  (sec-index/start-invalidation! ids))
+
+(defmethod b/finalize-invalidation! :memento.redis/cache [_ _ state invalidate?]
+  (sec-index/finalize-invalidation! state invalidate?))

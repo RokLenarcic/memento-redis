@@ -3,6 +3,7 @@
             [memento.redis.test-util :as util]
             [memento.redis.keys :as keys]
             [memento.redis.loader :as loader]
+            [memento.redis.sec-index :as sec-index]
             [memento.base :as b]
             [memento.core :as c]
             [taoensso.carmine :as car])
@@ -11,7 +12,7 @@
            (java.util.concurrent ConcurrentHashMap)
            (memento.base EntryMeta Segment)
            (memento.redis EntryEnvelope)
-           (memento.redis.poll Load Loader)))
+            (memento.redis.poll Load Loader MaintenanceWait MaintenanceWait$ForeignLoad)))
 
 (use-fixtures :each util/fixture-wipe)
 
@@ -20,6 +21,45 @@
   [v load-marker]
   (and (instance? UUID v)
        (not= load-marker v)))
+
+(deftest abandon-indexed-load-test
+  (doseq [n [1 501 1001]
+          [label marker-state active epoch expected]
+          [["missing marker" :missing :matching 6 0]
+           ["foreign marker" :foreign :matching 6 0]
+           ["active invalidation takes precedence" :ours :matching 6 -2]
+           ["unrelated active invalidation" :ours :unrelated nil 1]
+           ["expired invalidation record" :ours :stale nil 1]
+           ["missing epochs" :ours nil nil 1]
+           ["older epoch" :ours nil 4 1]
+           ["equal epoch" :ours nil 5 1]
+           ["newer epoch" :ours nil 6 -1]]]
+    (testing (str label " with " n " secondary IDs")
+      (util/wipe)
+      (let [key (util/test-key :abandon)
+            key-list (sec-index/keys-param-for-sec-idx util/test-keygen key (range n))
+            epochs-key (nth key-list 3)
+            active-key (nth key-list 4)
+            invalidation (util/test-key :invalidation)
+            marker (Load/newLoadMarker)
+            stored-marker (when-not (= :missing marker-state)
+                            (if (= :foreign marker-state) (Load/newLoadMarker) marker))]
+        (when stored-marker (util/add-entry :abandon stored-marker))
+        (car/wcar {}
+          (when active
+            (car/sadd active-key invalidation)
+            (when-not (= :stale active)
+              ;; A match at the end also exercises the final partial HMGET batch.
+              (car/hset invalidation (if (= :matching active) (last key-list) "unrelated") 1)))
+          (when epoch (car/hset epochs-key (last key-list) epoch)))
+        (is (= expected
+               (car/wcar {}
+                 (car/lua loader/abandon-load-w-sec-script key-list
+                          {:load-marker (car/raw (Load/loadMarkerBytes marker))
+                           :validation-epoch 5}))))
+        (is (= (when (#{0 -2} expected) stored-marker) (util/get-entry :abandon)))
+        (is (= (if (and active (not= :stale active)) #{invalidation} #{})
+               (set (car/wcar {} (car/smembers active-key)))))))))
 
 (deftest write-envelope-test
   (are [v]
@@ -35,17 +75,17 @@
   (util/add-entry "A" "X")
   (util/add-entry "B" "Y")
   (util/add-entry "C" (Load/newLoadMarker))
-  (let [ks [[(util/test-key "A") (Load. 0)]
-            [(util/test-key "B") (Load. 0)]
-            [(util/test-key "C") (Load. 0)]
-            [(util/test-key "D") (Load. 0)]]
-        results (loader/cached-entries
-                  {} ks)
-        delivery-by-key (into {} (map (fn [[k _load d]] [k d]) results))]
-    (is (= {(util/test-key "A") "X"
-            (util/test-key "B") "Y"
-            (util/test-key "D") b/absent}
-           delivery-by-key)))
+  (let [ks (mapv #(vector (util/test-key %) (Load.)
+                          (MaintenanceWait$ForeignLoad.))
+                 ["A" "B" "C" "D"])
+        results (loader/cached-entries {} ks)]
+    (is (= #{(util/test-key "A")
+             (util/test-key "B")
+             (util/test-key "D")}
+           (set (map first results))))
+    (is (= [(nth ks 0) (nth ks 1) (nth ks 3)] (vec results)))
+    (doseq [request results]
+      (is (identical? (get (into {} (map (juxt first identity) ks)) (first request)) request))))
   (is (= nil (loader/cached-entries {} [])))
   (is (= nil (loader/cached-entries {} nil))))
 
@@ -72,14 +112,26 @@
       (Thread/sleep 2000)
       (is (= their (util/get-entry "A"))))))
 
+(deftest refresh-load-markers-batches-large-input-test
+  (let [calls (atom [])
+        n (inc (* 2 loader/marker-refresh-batch-size))
+        keys (ArrayList. (mapv str (range n)))
+        markers (ArrayList. (repeatedly n #(Load/loadMarkerBytes (Load/newLoadMarker))))]
+    (with-redefs [loader/refresh-load-markers-script "script"
+                  loader/refresh-load-marker-batch
+                  (fn [_ batch-keys batch-markers _]
+                    (swap! calls conj [(count batch-keys) (count batch-markers)]))]
+      (loader/refresh-load-markers {} keys markers 5))
+    (is (= [[1000 1000] [1000 1000] [1 1]] @calls))))
+
 (deftest remove-load-markers-test
   (let [l (ConcurrentHashMap.)
         submap (ConcurrentHashMap.)
-        foreign-load (doto (Load. 0) (.foreignLoad))]
+        foreign-load (doto (Load.) (.clearLoadMarker))]
     (util/add-entry "A" (Load/newLoadMarker))
     (util/add-entry "B" (Load/newLoadMarker))
     (.put l {} submap)
-    (.put submap (util/test-key "A") (Load. 0))
+    (.put submap (util/test-key "A") (Load.))
     (.put submap (util/test-key "B") foreign-load)
     (loader/remove-load-markers l)
     (is (.isEmpty l))
@@ -91,14 +143,14 @@
    marker can be :none :our :their, which describes which marker is in the DB
 
    returns Loader"
-  ([] (Loader. "" util/test-keygen nil nil nil nil nil false (ConcurrentHashMap.) loader/support))
+  ([] (Loader. util/test-keygen nil nil nil nil nil false (ConcurrentHashMap.) loader/support))
   ([k local-marker? marker]
    (create-loader k local-marker? marker nil nil))
   ([k local-marker? marker ttl-ms fade-ms]
-   (let [loader (Loader. "" util/test-keygen nil nil (when ttl-ms [ttl-ms :ms]) (when fade-ms [fade-ms :ms]) nil false (ConcurrentHashMap.) loader/support)
-          entry (Load. 0)]
+   (let [loader (Loader. util/test-keygen nil nil (when ttl-ms [ttl-ms :ms]) (when fade-ms [fade-ms :ms]) nil false (ConcurrentHashMap.) loader/support)
+          entry (Load.)]
      (when-not local-marker?
-       (.foreignLoad entry))
+        (.clearLoadMarker entry))
      (.put (.connMap loader {}) (util/test-key k) entry)
      (case marker
        :none nil
@@ -109,7 +161,35 @@
 (defn load-for [^Loader loader k] (get-in (.getMaint loader) [{} (util/test-key k)]))
 
 (defn fetch [k load-marker load-ms fade-ms]
-  (loader/fetch {} (util/test-key k) (keys/epoch-key util/test-keygen "") load-marker load-ms fade-ms))
+  (loader/fetch {} (util/test-key k)
+                 (keys/epoch-key util/test-keygen)
+                  (keys/active-invalidation-records-key util/test-keygen)
+                (keys/entry-sec-index-key util/test-keygen (util/test-key k))
+                 load-marker load-ms fade-ms))
+
+(deftest fetch-response-shapes-test
+  (let [marker (Load/newLoadMarker)
+        entry-key (util/test-key :shapes)
+        id-key (keys/sec-index-id-key util/test-keygen :shapes)
+        record-key (keys/active-invalidation-key util/test-keygen "shapes")
+        byte-values #(mapv (fn [v] (if (bytes? v) (vec v) v)) %)]
+    (is (= [nil] (fetch :shapes marker 0 nil)))
+    (is (= [nil (vec (Load/loadMarkerBytes marker)) 0]
+           (byte-values (fetch :shapes marker 5000 nil))))
+    (is (= [1 (vec (Load/loadMarkerBytes marker)) 0]
+           (byte-values (fetch :shapes (Load/newLoadMarker) 5000 nil))))
+    (util/add-entry :shapes :value)
+    (is (= [1 (vec (EntryEnvelope/writeEnvelope :value)) 0]
+           (byte-values (fetch :shapes marker 5000 nil))))
+    (car/wcar {}
+      (car/sadd id-key (keys/entry-sec-index-key util/test-keygen entry-key)))
+    (sec-index/start-domain-invalidation! [{} util/test-keygen] [:shapes] "shapes")
+    (let [record-bytes (car/wcar {} (car/parse-raw
+                                    (car/smembers (keys/active-invalidation-records-key util/test-keygen))))]
+      (doseq [load-ms [0 5000]]
+        (is (= [nil (vec (first record-bytes))]
+               (byte-values (fetch :shapes marker load-ms nil))))))
+    (is (= 1 (car/wcar {} (car/exists record-key))))))
 
 (defn- decode-fetch-v
   "Decode the raw v returned by `loader/fetch` into a test-friendly value
@@ -119,8 +199,8 @@
     (nil? v) nil
     (and (bytes? v) (Load/isLoadMarker v)) (Load/loadMarker v)
     (and (bytes? v) (pos? (alength ^bytes v))
-         (or (= EntryEnvelope/TAG_UNTAGGED (aget ^bytes v 0))
-             (= EntryEnvelope/TAG_TAGGED   (aget ^bytes v 0))))
+         (or (= EntryEnvelope/TYPE_PLAIN (aget ^bytes v 0))
+             (= EntryEnvelope/TYPE_INDEXED (aget ^bytes v 0))))
     (EntryMeta/unwrap (EntryEnvelope/readEnvelope v))
     :else v))
 
@@ -141,7 +221,8 @@
           [p ret redis-val load :as start] (start-load l :x1)]
       (is (= (.getLoadMarker load) redis-val))
       (is (not (realized? ret)))
-      (deliver p nil)))
+      (deliver p nil)
+      (is (nil? (deref ret 5000 :timeout)))))
   (testing "if no entry and there's a load marker there, have load that is awaiting"
     (let [l (create-loader)
           marker (Load/newLoadMarker)
@@ -162,23 +243,29 @@
       (is (= "55" (deref ret 5000 :timeout))))))
 
 (deftest complete-test
-  (testing "leave alone non-remote load, await foreign load"
-    (let [l (create-loader "A" false :none)
-          [_ _ redis-val load :as start] (start-load l "A")
-          [ret redis-after load-after] (deliver-val l start "A" :some)
-          ]
-      (is (= nil redis-val))
-      (is (= nil (.getLoadMarker load)))
-      ;; we were awaiting another thread load
-      (is (= :deliver-timeout ret))
-      (is (= nil (.getLoadMarker load-after)))
-      (is (= nil redis-after))))
+  (testing "foreign load waits for maintenance, not the user function"
+    (let [l (create-loader)
+          marker (Load/newLoadMarker)
+          _ (util/add-entry "A" marker)
+          [p ret redis-val load] (start-load l "A")]
+      (try
+        (deliver p :unused)
+        (is (= marker redis-val))
+        (is (nil? (.getLoadMarker load)))
+         (is (instance? MaintenanceWait$ForeignLoad (.getMaintenanceWait load)))
+        (is (not (realized? ret)))
+        (util/add-entry "A" :some)
+        (loader/maintenance-step (.getMaint l) false)
+        (is (= :some (deref ret 5000 :timeout)))
+        (is (nil? (load-for l "A")))
+        (finally (future-cancel ret)))))
   (testing "our load, finish with non-cache"
     ;; our load, should delete redis marker and deliver local
     (let [l (create-loader)
           [_ _ redis-val load :as start] (start-load l "B")
+          _ (is (= (.getLoadMarker load) redis-val))
           [ret redis-after load-after] (deliver-val l start "B" (c/do-not-cache :some))]
-      (is (= (.getLoadMarker load) redis-val))
+      (is (nil? (.getLoadMarker load)))
       ;;
       (is (= :some ret))
       (is (= nil redis-after))
@@ -187,8 +274,9 @@
     ;; our load, should delete redis marker and deliver local
     (let [l (create-loader)
           [_ _ redis-val load :as start] (start-load l "B")
+          _ (is (= (.getLoadMarker load) redis-val))
           [ret redis-after load-after] (deliver-val l start "B" :some)]
-      (is (= (.getLoadMarker load) redis-val))
+      (is (nil? (.getLoadMarker load)))
       ;;
       (is (= :some ret))
       (is (= :some redis-after))
@@ -198,7 +286,7 @@
           [_ _ redis-val load :as start] (start-load l "C")
           _ (car/wcar {} (car/del (util/test-key "C")))
           [ret redis-after load-after] (deliver-val l start "C" (c/do-not-cache :some))]
-      (is (= redis-val (.getLoadMarker load)))
+      (is (nil? (.getLoadMarker load)))
       (is (= nil redis-after))
       (is (= :some ret))
       (is (= nil load-after))))
@@ -207,8 +295,8 @@
           [_ _ redis-val load :as start] (start-load l "C")
           _ (car/wcar {} (car/del (util/test-key "C")))
           [ret redis-after load-after] (deliver-val l start "C" :some)]
-      (is (= redis-val (.getLoadMarker load)))
-      (is (= nil redis-after))
+      (is (nil? (.getLoadMarker load)))
+      (is (= :some redis-after))
       (is (= :some ret))
       (is (= nil load-after)))))
 
@@ -221,7 +309,7 @@
       (is (= 0 validation-epoch))
       (is (= load-marker (util/get-entry "A")))))
   (testing "load marker captures current Redis epoch"
-    (car/wcar {} (car/set (keys/epoch-key util/test-keygen "") 4))
+    (car/wcar {} (car/set (keys/epoch-key util/test-keygen) 4))
     (let [load-marker (Load/newLoadMarker)
           [present? v validation-epoch] (fetch "epoch" load-marker 1000000 10000)]
       (is (not present?))
@@ -270,46 +358,15 @@
       (is (= v nil))
       (is (= nil (util/get-entry "missing"))))))
 
-(deftest maintenance-step-test
-  (testing "Fetching results, returning b/absent"
-    (let [l (create-loader :a false :none)
-          p (-> (.getMaint l) (.get {}) (.get (util/test-key :a)) (.getPromise))]
-      (is (= b/absent (.getNow p)))
-      (loader/maintenance-step (.getMaint l) false)
-      (is (= b/absent (.await p :a)))
-      (is (= {{} {}} (.getMaint l)))))
-  (testing "Fetching results"
-    (let [l (create-loader :a false :none)
-          _ (util/add-entry :a true)
-          p (-> (.getMaint l) (.get {}) (.get (util/test-key :a)) (.getPromise))]
-      (is (= b/absent (.getNow p)))
-      (loader/maintenance-step (.getMaint l) false)
-      (is (= true (EntryMeta/unwrap (.await p :a))))
-      (is (= {{} {}} (.getMaint l))))))
-
-(deftest stale-maintenance-result-does-not-deliver-to-replaced-load-test
+(deftest maintenance-skips-foreign-load-without-wait-test
   (let [l (create-loader :a false :none)
-        loads (-> (.getMaint l) (.get {}))
-        k (util/test-key :a)
-        old-load (.get loads k)
-        new-load (Load. 0)
-        _ (.foreignLoad new-load)
-        old-p (.getPromise old-load)
-        new-p (.getPromise new-load)]
-    (util/add-entry :a true)
-    (is (.remove loads k old-load))
-    (.invalidate old-p)
-    (.releaseResult old-p)
-    (.put loads k new-load)
-    (doseq [[k load delivery] (loader/cached-entries {} [[k old-load]])]
-      (when-not (= delivery :load-marker)
-        (when (.remove loads k load)
-          (let [p (.getPromise ^Load load)]
-            (.deliver p delivery (#'loader/latest-tag-invalidation delivery))
-            (.releaseResult p)))))
-    (is (= b/absent (.getNow old-p)))
-    (is (= b/absent (.getNow new-p)))
-    (is (= new-load (.get loads k)))))
+        load (load-for l :a)
+        calls (atom [])]
+    (with-redefs [loader/cached-entries (fn [_ requests] (swap! calls into requests) nil)]
+      (loader/maintenance-step (.getMaint l) false))
+    (is (empty? @calls))
+    (is (identical? load (load-for l :a)))
+    (is (not (.isInvalid (.getPromise load))))))
 
 (deftest invalidate-by-pred-removes-and-releases-load-test
   (let [l (create-loader :a false :none)
@@ -320,11 +377,28 @@
     (is (= b/absent (.getNow p)))
     (is (nil? (.get loads k)))))
 
-(deftest same-jvm-late-joiner-coalesces-onto-our-load-test
-  ;; Regression for: loads.remove(key, newLoad) is in the local-load `finally`,
-  ;; after p.deliver. A same-JVM caller that arrives during the load must attach
-  ;; to the existing Load (same identity) and receive the published value via
-  ;; SpecialPromise.await, rather than starting a second load.
+(deftest invalidation-wins-loader-exception-race-test
+  (let [l (create-loader)
+        started (promise)
+        release (promise)
+        k (util/test-key :exception-race)
+        segment (Segment. (fn []
+                            (deliver started true)
+                            (try
+                              @release
+                              (catch InterruptedException _))
+                            (throw (ex-info "discarded failure" {})))
+                          nil "" {})
+        result (future
+                 (try
+                   (.get l {} segment nil k)
+                   (catch Throwable t t)))]
+    @started
+    (.invalidate l {} k)
+    (deliver release true)
+    (is (identical? b/absent @result))))
+
+(deftest same-jvm-joiner-shares-stored-value-test
   (let [l (create-loader)
         k :coalesce-key
         gate (promise)
@@ -335,11 +409,29 @@
         joiner-fut (future (.get l {} s nil (util/test-key k)))
         _ (Thread/sleep 200)
         joiner-load (load-for l k)]
-    ;; While the user fn is blocked, the joiner must observe the same Load
-    ;; instance — proving putIfAbsent coalesced it onto our promise.
     (is (some? first-load))
     (is (identical? first-load joiner-load))
     (deliver gate :go)
     (is (= "VAL" (deref loader-fut 5000 :loader-timeout)))
     (is (= "VAL" (deref joiner-fut 5000 :joiner-timeout)))))
 
+(deftest expired-marker-retries-on-same-load-test
+  (doseq [no-cache? [false true]]
+    (let [l (create-loader)
+          k (util/test-key :expired)
+          loads (atom [])
+          markers (atom [])
+          segment (Segment. (fn []
+                              (let [load (load-for l :expired)]
+                                (swap! loads conj load)
+                                (swap! markers conj (.getLoadMarker load))
+                                (when (= 1 (count @loads))
+                                  (car/wcar {} (car/del k)))
+                                (if no-cache? (c/do-not-cache :retried) :retried)))
+                            nil "" {})]
+      (is (= :retried (.get l {} segment nil k)))
+      (is (= 2 (count @loads)))
+      (is (apply identical? @loads))
+      (is (= 2 (count (set @markers))))
+      (is (= (when-not no-cache? :retried) (util/get-entry :expired)))
+      (car/wcar {} (car/del k)))))

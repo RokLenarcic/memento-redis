@@ -3,22 +3,22 @@
             [memento.base :as b]
             [memento.config :as mc]
             [memento.redis.keys :as keys]
-            [memento.redis.listener :as listener]
             [memento.redis.sec-index :as sec-index]
             [taoensso.carmine :as car])
-  (:import (memento.base EntryMeta InvalidationClock TagInvalidation)
+  (:import (memento.base EntryMeta)
            (memento.redis EntryEnvelope)
            (java.util.concurrent ConcurrentHashMap)
            (java.util.function BiConsumer)
            (java.util ArrayList List)
-           (memento.redis.poll Load Loader LoaderSupport)))
+           (java.nio ByteBuffer)
+            (memento.redis.poll MaintenanceWait MaintenanceWait$ForeignLoad MaintenanceWait$InvalidationRecord MaintenanceWait$SecondaryIds Load Loader LoaderSupport)))
 
 (def ^ConcurrentHashMap maint
   "Map of conn to map of key to promise.
 
   For each connection the submap contains Redis keys to a Load object. In Load object:
   - If marker is present, then it's our load, and we must deliver to redis.
-  - If not, a foreign JVM is going to deliver to Redis, and we must scan redis for it."
+   - Maintenance waits signal the local owner to retry; only that owner delivers the result."
   (ConcurrentHashMap. 4 (float 0.75) 8))
 
 (def load-marker-fade-sec
@@ -27,61 +27,109 @@
   second by a daemon thread, however a long GC will cause LoadMarkers to fade when they shouldn't.
 
   Adjust this setting appropriately via memento.redis.load_marker_fade system property."
-  (Integer/parseInt (System/getProperty "memento.redis.load_marker_fade" "5")))
+  (parse-long (System/getProperty "memento.redis.load_marker_fade" "5")))
 
 (def cached-entries-script (slurp (io/resource "memento/redis/poll/cached-entries.lua")))
 (def refresh-load-markers-script (slurp (io/resource "memento/redis/poll/refresh-load-markers.lua")))
+(def marker-refresh-batch-size 1000)
+(def invalidation-statuses-script (slurp (io/resource "memento/redis/poll/invalidation-statuses.lua")))
 
-(defn latest-tag-invalidation
-  "Compute the latest tag-invalidation epoch for a value about to be delivered."
-  [v]
-  (if (instance? EntryMeta v)
-    (.lastInvalidatedEpoch TagInvalidation/INSTANCE (.getTagIdents ^EntryMeta v))
-    InvalidationClock/NO_INVALIDATION_EPOCH))
+(defn invalidation-statuses
+  "One atomic domain observation, with record flags followed by secondary-ID flags."
+  [conn active-records-key record-keys id-keys]
+  (car/wcar conn
+    (car/lua invalidation-statuses-script
+             (into [active-records-key] (concat (map car/raw record-keys) id-keys))
+             [(count record-keys)])))
+
+(defn maintain-invalidation-waits
+  "Deduplicate watched records and IDs per domain. Only signal the observed wait;
+   the owner remains responsible for marker cleanup and result-promise release."
+  [conn ^ConcurrentHashMap loads-map]
+  (let [waits (for [[k ^Load load] loads-map
+                    :let [wait (.getMaintenanceWait load)]
+                    :when (and wait (not (instance? MaintenanceWait$ForeignLoad wait)))]
+                [k load wait])]
+    (doseq [[active-key entries]
+            (group-by (fn [[_ ^Load load _]]
+                        (keys/active-invalidation-records-key (.getKeysGenerator load)))
+                      waits)]
+      (let [requests (mapv (fn [[k load ^MaintenanceWait wait]]
+                             [k load wait
+                               (if (instance? MaintenanceWait$InvalidationRecord wait)
+                                 [[:record (ByteBuffer/wrap (.getKey ^MaintenanceWait$InvalidationRecord wait))]]
+                                 (mapv #(vector :id %) (subvec (.getKeys ^MaintenanceWait$SecondaryIds wait) 6)))])
+                           entries)
+            signal! (fn [[k ^Load load ^MaintenanceWait wait] failure]
+                      (when (and (identical? load (.get loads-map k))
+                                 (identical? wait (.getMaintenanceWait load)))
+                        (.complete wait failure)))]
+        (try
+          ;; One snapshot per domain: merging separate snapshots can miss an
+          ;; overlapping invalidation that starts between batches.
+          (let [watched (vec (distinct (mapcat #(nth % 3) requests)))
+                records (filterv #(= :record (first %)) watched)
+                ids (filterv #(= :id (first %)) watched)
+                ordered (into records ids)
+                flags (invalidation-statuses conn active-key
+                                             (mapv #(.array ^ByteBuffer (second %)) records)
+                                             (mapv second ids))
+                _ (when-not (= (count ordered) (count flags))
+                    (throw (ex-info "Incomplete invalidation status response" {})))
+                statuses (zipmap ordered flags)]
+            (doseq [[_ _ _ watched :as request] requests]
+              (when (every? #(zero? (get statuses %)) watched)
+                (signal! request nil))))
+          (catch Throwable failure
+            (doseq [request requests] (signal! request failure))))))))
+
+(defn invalidation-maintenance-step [^ConcurrentHashMap maint]
+  (let [[[conn loads :as first-conn] & more] (seq maint)
+        jobs (mapv (fn [[conn loads]]
+                     (future (maintain-invalidation-waits conn loads))) more)]
+    (when first-conn (maintain-invalidation-waits conn loads))
+    (doseq [job jobs] @job)))
 
 (defn cached-entries
-  "Fetches keys to retrieve values stored by foreign JVMs.
+  "Polls foreign-load status without returning cached values.
 
-  Returns a list of [key load-obj delivery-value] triples where delivery-value
-  is one of:
-    - :load-marker            → status 0: still a foreign load marker, keep waiting
-    - b/absent                → status 2: key missing entirely (foreign loader died)
-    - EntryMeta               → status 1: real value envelope, decoded
-
-  See doc/future-tag-invalidation.md §5.9 for the cross-JVM joiner path semantics."
+   Returns the original request tuples for completed or abandoned foreign loads."
   [conn k-loads]
   (when (seq k-loads)
     (let [k-loads-vec (vec k-loads)
           raw-results (car/wcar conn
                         (car/parse-raw
                           (car/lua cached-entries-script (mapv first k-loads-vec) [])))]
-      (keep (fn [[i status ^bytes env]]
-              (let [[k load] (nth k-loads-vec (dec (long i)))]
+      (keep (fn [[i status]]
+              (let [request (nth k-loads-vec (dec (long i)))]
                 (case (long status)
                   0 nil
-                  2 [k load b/absent]
-                  1 (let [delivered (if (EntryEnvelope/isEntryEnvelope env)
-                                       (EntryEnvelope/readEnvelope env)
-                                       (do (car/wcar conn (car/del k)) b/absent))]
-                      [k load delivered]))))
+                  1 request
+                  2 request)))
             raw-results))))
+
+(defn refresh-load-marker-batch [conn keys markers marker-fade]
+  (let [argv (ArrayList.)]
+    (doseq [marker markers]
+      (.add argv (car/raw marker)))
+    (.add argv marker-fade)
+    (car/wcar conn
+      (car/lua refresh-load-markers-script keys argv))))
 
 (defn refresh-load-markers
   "Refresh expire of load markers under keys ks, if they are still the same as we
   expect. markers must contain raw [0x03][16B UUID] byte arrays."
   [conn ^List ks ^List markers marker-fade]
   (when (seq ks)
-      (let [argv (ArrayList.)]
-        (doseq [m markers]
-          (.add argv (car/raw m)))
-      (.add argv marker-fade)
-      (car/wcar conn
-                (car/lua refresh-load-markers-script ks argv)))))
+    (doseq [offset (range 0 (count ks) marker-refresh-batch-size)]
+      (let [end (min (count ks) (+ offset marker-refresh-batch-size))
+            batch-keys (.subList ks offset end)
+            batch-markers (.subList markers offset end)]
+        (refresh-load-marker-batch conn batch-keys batch-markers marker-fade)))))
 
 (defn maintain-conn-loads
-  "Maintains the list of ongoing loads. It will fetch and fill promises for entries that were
-  completed by other processes. If refresh-load-markers is true, it will also extends load markers
-  this JVM owns.
+  "Signals owners waiting for foreign loads and optionally refreshes our load markers.
+   Status observations never complete result promises or remove loads.
 
   This should be only called from one thread."
   [conn ^ConcurrentHashMap loads-map refresh-load-markers?]
@@ -89,20 +137,26 @@
         load-markers (ArrayList.)
         upstream-keys (ArrayList.)
         extractor (reify BiConsumer
-                     (accept [this k load]
-                       (if-let [marker (.loadMarkerBytes ^Load load)]
-                         (when refresh-load-markers?
-                           (.add load-marker-keys k)
-                           (.add load-markers marker))
-                        (.add upstream-keys [k load]))))]
+                      (accept [this k load]
+                        (if-let [marker (.loadMarkerBytes ^Load load)]
+                          (when refresh-load-markers?
+                            (.add load-marker-keys k)
+                            (.add load-markers marker)))
+                        (when-let [wait (.getMaintenanceWait ^Load load)]
+                          (when (instance? MaintenanceWait$ForeignLoad wait)
+                            (.add upstream-keys [k load wait])))))]
     (.forEach loads-map extractor)
     (when refresh-load-markers?
       (refresh-load-markers conn load-marker-keys load-markers load-marker-fade-sec))
-    (doseq [[k load delivery] (cached-entries conn upstream-keys)]
-      (when (.remove loads-map k load)
-        (let [p (.getPromise ^Load load)]
-          (.deliver p delivery (latest-tag-invalidation delivery))
-          (.releaseResult p))))))
+    (let [signal! (fn [[k ^Load load ^MaintenanceWait wait] failure]
+                    (when (and (identical? load (.get loads-map k))
+                               (identical? wait (.getMaintenanceWait load)))
+                      (.complete wait failure)))]
+      (try
+        (doseq [request (cached-entries conn upstream-keys)]
+          (signal! request nil))
+        (catch Throwable failure
+          (doseq [request upstream-keys] (signal! request failure)))))))
 
 (defn maintenance-step
   "Perform maintenance multithreaded, one future per each connection after the first."
@@ -132,9 +186,9 @@
 (def fetch-script (slurp (io/resource "memento/redis/fetch.lua")))
 
 (defn fetch
-  "Fetch a value, returns [present? val validation-epoch].
+  "Fetch a value. See doc/secondary-index-invalidation.md for response shapes.
 
-  Under the wire protocol (§5.1), `val` comes back as raw bytes (envelope
+  Under the wire protocol, `val` comes back as raw bytes (envelope
   bytes for cached values, 17-byte load-marker bytes for foreign / our load
   markers, nil for missing keys when load-ms is non-positive).
 
@@ -147,36 +201,80 @@
   inserted (used by Loader.ifCached).
 
   fade-ms is fade setting for entries in ms if any."
-  [conn k epoch-key load-marker load-ms fade-ms]
+  [conn k epoch-key active-invalidation-records-key entry-indexes-key load-marker load-ms fade-ms]
   (car/wcar conn
     (car/parse-raw
       (car/lua fetch-script
-               {:k k :epoch-key epoch-key}
+               {:k k
+                :epoch-key epoch-key
+                 :active-invalidation-records-key active-invalidation-records-key
+                :entry-indexes-key entry-indexes-key}
                {:fade-ms (if fade-ms fade-ms -1)
                 :load (if (and load-ms (pos-int? load-ms)) 1 0)
                 :load-marker (car/raw (Load/loadMarkerBytes load-marker))
                 :load-ms load-ms}))))
 
 (def abandon-load-script (slurp (io/resource "memento/redis/poll/abandon-load.lua")))
+(def abandon-load-w-sec-script (slurp (io/resource "memento/redis/poll/abandon-load-w-sec.lua")))
 (def finish-load-script (slurp (io/resource "memento/redis/poll/finish-load.lua")))
 (def put-value-script (slurp (io/resource "memento/redis/poll/put-value.lua")))
 (def put-value-w-sec-script (slurp (io/resource "memento/redis/poll/put-value-w-sec.lua")))
 (def bulk-set (slurp (io/resource "memento/redis/poll/bulk-set.lua")))
+
+(defn complete-load
+  "Finalize a claimed load in Redis. Kept separate from LoaderSupport so race tests can
+   gate the interval between Redis publication and local waiter release."
+  [conn key-list values]
+  (if (= 3 (count key-list))
+    (car/wcar conn
+      (car/lua finish-load-script
+               {:k (first key-list)
+                :indexes-key (second key-list)
+                :entry-indexes-key (nth key-list 2)}
+               values))
+    (let [ret (car/wcar conn (car/lua sec-index/finish-load-script key-list values))]
+      (.put sec-index/all-indexes [conn (second key-list)] true)
+      ret)))
+
+(defn put-value [conn kg k value expire]
+  (let [sec-ids (when (instance? EntryMeta value)
+                  (let [entry ^EntryMeta value]
+                    (when (.isNoCache entry)
+                      (throw (IllegalArgumentException. "Cannot store a no-cache EntryMeta")))
+                    (.getSecIds entry)))
+        values {:v (car/raw (EntryEnvelope/writeEnvelope value))
+                :ttl-ms (or expire -1)}]
+    (if-let [sec-ids (seq sec-ids)]
+      (let [key-list (sec-index/keys-param-for-sec-idx kg k sec-ids)
+            ret (car/wcar conn (car/lua put-value-w-sec-script key-list values))]
+        (when (= 1 ret)
+          (.put sec-index/all-indexes [conn (second key-list)] true)))
+      (car/wcar conn
+        (car/lua put-value-script
+                 {:k k
+                  :entry-indexes-key (keys/entry-sec-index-key kg k)
+                  :indexes-key (keys/sec-indexes-key kg)}
+                 (assoc values :entryfield "__memento_entry__"))))))
 
 (def support
   (reify LoaderSupport
     (fetchEntry [this conn k load load-ms fade-ms]
       (fetch conn
              k
-             (keys/epoch-key (.getKeysGenerator ^Load load) (.getCacheName ^Load load))
+             (keys/epoch-key (.getKeysGenerator ^Load load))
+             (keys/active-invalidation-records-key (.getKeysGenerator ^Load load))
+             (keys/entry-sec-index-key (.getKeysGenerator ^Load load) k)
              (.getLoadMarker ^Load load)
              load-ms
              fade-ms))
-    (fetchCachedEntry [this conn cname kg k fade-ms]
+    (fetchCachedEntry [this conn kg k fade-ms]
       (car/wcar conn
         (car/parse-raw
           (car/lua fetch-script
-                   {:k k :epoch-key (keys/epoch-key kg cname)}
+                    {:k k
+                     :epoch-key (keys/epoch-key kg)
+                     :active-invalidation-records-key (keys/active-invalidation-records-key kg)
+                     :entry-indexes-key (keys/entry-sec-index-key kg k)}
                    {:fade-ms (if fade-ms fade-ms -1)
                     :load 0
                     :load-marker (car/raw (byte-array 0))
@@ -187,49 +285,39 @@
       (let [values {:load-marker (car/raw (.loadMarkerBytes ^Load load))
                     :v (car/raw (EntryEnvelope/writeEnvelope value))
                     :ttl-ms (or expire -1)
-                    :validation-epoch (or (.getValidationEpoch ^Load load) -1)}]
-        (if (= 1 (count key-list))
-          (car/wcar conn (car/lua finish-load-script {:k (first key-list)} values))
-          (let [ret (car/wcar conn (car/lua sec-index/finish-load-script key-list values))]
-            (.put sec-index/all-indexes [conn (second key-list)] true)
-            ret))))
-    (putValue [this conn cname kg k value expire]
-      ;; putValue is an explicit write, not a claimed load completion.
-      (let [tag-idents (when (instance? EntryMeta value)
-                         (let [entry ^EntryMeta value]
-                           (when (.isNoCache entry)
-                             (throw (IllegalArgumentException. "Cannot store a no-cache EntryMeta")))
-                           (.getTagIdents entry)))
-            values {:v (car/raw (EntryEnvelope/writeEnvelope value))
-                    :ttl-ms (or expire -1)}]
-        (if-let [tag-idents (seq tag-idents)]
-          (let [key-list (sec-index/keys-param-for-sec-idx kg k cname tag-idents)
-                ret (car/wcar conn (car/lua put-value-w-sec-script key-list values))]
-            (.put sec-index/all-indexes [conn (second key-list)] true)
-            ret)
-          (car/wcar conn (car/lua put-value-script {:k k} values)))))
-    (putValues [this conn keys values expire]
+                    :validation-epoch (or (.getValidationEpoch ^Load load) -1)
+                    :entryfield "__memento_entry__"}]
+        (complete-load conn key-list values)))
+    (putValue [this conn kg k value expire]
+      (put-value conn kg k value expire))
+    (putValues [this conn kg keys values expire]
       (car/wcar conn
         (car/lua bulk-set
-                  keys
+                  (into [(keys/sec-indexes-key kg)]
+                        (mapcat #(vector % (keys/entry-sec-index-key kg %)))
+                        keys)
                   (conj (mapv #(car/raw (EntryEnvelope/writeEnvelope %)) values)
+                        "__memento_entry__"
                         (or expire -1)))))
     (abandonLoad [this conn key load]
+      (long
+        (car/wcar conn
+          (car/lua abandon-load-script {:k key}
+                   {:load-marker (car/raw (.loadMarkerBytes ^Load load))}))))
+    (abandonIndexedLoad [this conn key-list load]
       (car/wcar conn
-        (car/lua abandon-load-script {:k key}
-                 {:load-marker (car/raw (.loadMarkerBytes ^Load load))})))
-    (completeLoadKeys [this cname kg k tag-idents]
-      (if (seq tag-idents)
-        (sec-index/keys-param-for-sec-idx kg k cname tag-idents)
-        [k]))
-    (ensureListener [this conn]
-      (listener/ensure-l conn))
+        (car/lua abandon-load-w-sec-script key-list
+                 {:load-marker (car/raw (.loadMarkerBytes ^Load load))
+                  :validation-epoch (or (.getValidationEpoch ^Load load) -1)})))
+    (completeLoadKeys [this kg k sec-ids]
+      (if (seq sec-ids)
+        (sec-index/keys-param-for-sec-idx kg k sec-ids)
+        [k (keys/sec-indexes-key kg) (keys/entry-sec-index-key kg k)]))
     (delEntry [this conn key]
       (car/wcar conn (car/del key)))))
 
 (defn for-conf [conf keygen]
-  (Loader. (:memento.redis/name conf "")
-           keygen
+  (Loader. keygen
            (mc/ret-fn conf)
            (mc/ret-ex-fn conf)
            (mc/ttl conf)

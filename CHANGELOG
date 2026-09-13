@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+- Secondary-index invalidation now uses Memento's backend lifecycle hooks and
+  Redis-native epochs exclusively; mount tags and JVM epoch listeners are no longer required.
+- Active secondary-ID invalidations use leased Redis records, preventing loads in any JVM
+  from publishing matching entries or fetching them as hits during `with-invalidation` write intervals.
+- Secondary-ID indexes now span cache names within a Redis connection/key-generator domain.
+- Entry reverse indexes remove obsolete secondary-ID memberships atomically on replacement.
+- **Redis secondary-index key format changed:** upgrading from 2.x requires clearing existing
+  Memento Redis entries and metadata.
+- Migrated to Memento 3.0.86 and its arbitrary secondary-ID API.
+- **Breaking for custom key generators:** `KeysGenerator` now requires
+  `active-invalidation-records-key`, `active-invalidation-key`, and `entry-sec-index-key` implementations.
+- Owner waits on `Load` use `MaintenanceWait.ForeignLoad`,
+  `MaintenanceWait.InvalidationRecord`, and `MaintenanceWait.SecondaryIds`. After maintenance
+  notification, the same local owner retries full `fetch.lua`; joiners continue awaiting its final
+  `RedisPromise` result.
+- Maintenance polling is status-only: it never transfers cached values, removes loads, or
+  completes/rejects result promises. Notifications check both load and wait identity.
+- Every owner fetch attempt uses a fresh claim token. Marker refresh includes only non-null
+  candidate/owned markers and is protected by Redis token equality, never refreshing foreign markers.
+- Invalidation waits retain their configurable 60-second default timeout. Foreign-load waits
+  remain interruptible without an added timeout. Invalidation is centralized per domain, with
+  no Pub/Sub or invalidation count maps.
+- Successful results are linearized at the Redis fetch or successful load completion. Already-attached
+  callers share the result even if Redis invalidation occurs before delivery; they do not all reread
+  after successful loading or polling. Fresh calls after local load removal reread Redis.
+
 ## 2.0.x
 
 - **Redis wire format has changed.** Entries written by 1.x are not

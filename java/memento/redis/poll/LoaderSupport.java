@@ -15,42 +15,42 @@ public interface LoaderSupport {
 
     /**
      * {@link #completeLoad} return code: nothing was written because the load marker
-     * stored under the key no longer matches ours. Another loader (or an invalidation)
-     * raced ahead and cleared/replaced our claim. The caller's in-flight value is still
-     * valid for the joiners that already attached to the promise; we just don't
-     * publish it to Redis. Emitted by both finish-load.lua and finish-load-w-sec.lua.
+     * stored under the key no longer matches ours. Another loader or invalidation
+     * cleared/replaced our claim, so callers must retry through Redis.
      */
     int COMPLETE_LOAD_MARKER_MISMATCH = 0;
 
     /**
-     * {@link #completeLoad} return code (tagged variant only): one of the tags we
+     * {@link #completeLoad} return code (secondary-indexed variant only): one of the secondary IDs we
      * depended on was invalidated between {@link #fetchEntry} (which captured
      * the validation epoch) and finalization. The script removed our load marker
-     * from Redis. The caller must reject the in-JVM promise so joiners re-loop.
+     * from Redis. The local owner retries while joiners remain on its result promise.
      * Emitted only by finish-load-w-sec.lua.
      */
-    int COMPLETE_LOAD_STALE_TAG = -1;
+    int COMPLETE_LOAD_STALE_SEC_ID = -1;
+
+    /** The load depends on a secondary ID whose invalidation interval is still active. */
+    int COMPLETE_LOAD_ACTIVE_INVALIDATION = -2;
 
     IPersistentVector fetchEntry(Object conn, Object k, Load load, Object loadMs, Object fadeMs);
 
-    IPersistentVector fetchCachedEntry(Object conn, Object cacheName, Object keysGenerator, Object k, Object fadeMs);
+    IPersistentVector fetchCachedEntry(Object conn, Object keysGenerator, Object k, Object fadeMs);
 
     int completeLoad(Object conn, IPersistentVector keys, Object value, Load load, Long expire);
 
-    void putValue(Object conn, Object cacheName, Object keysGenerator, Object key, Object value, Long expire);
+    void putValue(Object conn, Object keysGenerator, Object key, Object value, Long expire);
 
-    void putValues(Object conn, List<Object> keys, List<Object> values, Long expire);
+    void putValues(Object conn, Object keysGenerator, List<Object> keys, List<Object> values, Long expire);
 
-    void abandonLoad(Object conn, Object key, Load load);
+    int abandonLoad(Object conn, Object key, Load load);
 
-    IPersistentVector completeLoadKeys(Object cacheName, Object keysGenerator, Object key, IPersistentSet tagIdents);
+    int abandonIndexedLoad(Object conn, IPersistentVector keys, Load load);
 
-    void ensureListener(Object conn);
+    IPersistentVector completeLoadKeys(Object keysGenerator, Object key, IPersistentSet secIds);
 
     /**
      * Issue a {@code DEL key} against {@code conn}. Used by the corrupt-
-     * discriminator path in {@link Loader#get}'s hit branch for livelock
-     * prevention (§5.4.2).
+     * discriminator path in {@link Loader#get}'s hit branch for livelock prevention.
      */
     void delEntry(Object conn, Object key);
 }
