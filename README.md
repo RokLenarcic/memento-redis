@@ -13,7 +13,11 @@ Memento Redis 3.0 changes secondary-index metadata from cache-name-scoped keys t
 Redis connection and key generator, and adds per-entry reverse-index records. Before upgrading,
 clear existing Memento Redis entries with
 `memento.redis/nuke!!`; otherwise entries indexed by 2.x metadata cannot be invalidated through the
-new global secondary index. Do not run 2.x and 3.0 writers against the same keyspace concurrently.
+new global secondary index. The affected data is limited to entries written with 2.x tag/secondary
+metadata: ordinary non-indexed entries remain readable, but old indexed entries can remain readable
+after a 3.0 secondary-ID invalidation because they have no 3.0 reverse-index record. They are
+eventually replaced or removed through normal cache writes, explicit clears, or expiry. Do not run
+2.x and 3.0 writers against the same keyspace concurrently.
 
 ## ⚠ Upgrade Note: 2.0.x Changes the Redis Wire Format
 

@@ -1,6 +1,29 @@
 # Changelog
 
-## Unreleased
+## 3.0.35
+
+### Breaking Changes
+
+- Requires Memento `3.0.89` or later and its arbitrary secondary-ID API. Memento 2.x tag-based
+  invalidation is not compatible with this release.
+- Replace Memento 2.x tag usage with secondary IDs: use `with-sec-id` instead of tag wrappers and
+  `memo-clear-sec-id!` instead of tag invalidation helpers.
+- **Redis secondary-index metadata has changed:** secondary indexes are now shared by Redis
+  connection/key-generator domain instead of scoped by cache name, and entries use reverse-index
+  records. Clear all Memento Redis entries and metadata before upgrading from 2.x; do not run 2.x
+  and 3.0 writers against the same keyspace concurrently.
+- If the keyspace is not cleared immediately, ordinary non-indexed entries remain readable. The
+  affected entries are those written with 2.x tag/secondary metadata: they can remain readable after
+  a 3.0 secondary-ID invalidation because they have no 3.0 reverse-index record. They are eventually
+  replaced or removed by normal cache writes, explicit clears, or expiry.
+- To clear a keyspace before upgrading, run `(memento.redis/nuke!! #'your.memoized/function)` from
+  an application configured with the same Redis connection and key generator. Repeat for each
+  distinct Redis database/connection/key-generator combination.
+- **Custom `KeysGenerator` implementations must be updated:** `epoch-key` and `sec-index-id-key`
+  changed arity and semantics; `sec-id-epochs-key`, `active-invalidation-records-key`,
+  `active-invalidation-key`, and `entry-sec-index-key` are now required.
+
+### Secondary Invalidation
 
 - Secondary-index invalidation now uses Memento's backend lifecycle hooks and
   Redis-native epochs exclusively; mount tags and JVM epoch listeners are no longer required.
@@ -8,11 +31,9 @@
   from publishing matching entries or fetching them as hits during `with-invalidation` write intervals.
 - Secondary-ID indexes now span cache names within a Redis connection/key-generator domain.
 - Entry reverse indexes remove obsolete secondary-ID memberships atomically on replacement.
-- **Redis secondary-index key format changed:** upgrading from 2.x requires clearing existing
-  Memento Redis entries and metadata.
-- Migrated to Memento 3.0.86 and its arbitrary secondary-ID API.
-- **Breaking for custom key generators:** `KeysGenerator` now requires
-  `active-invalidation-records-key`, `active-invalidation-key`, and `entry-sec-index-key` implementations.
+
+### Load Coordination
+
 - Owner waits on `Load` use `MaintenanceWait.ForeignLoad`,
   `MaintenanceWait.InvalidationRecord`, and `MaintenanceWait.SecondaryIds`. After maintenance
   notification, the same local owner retries full `fetch.lua`; joiners continue awaiting its final
@@ -23,7 +44,7 @@
   candidate/owned markers and is protected by Redis token equality, never refreshing foreign markers.
 - Invalidation waits retain their configurable 60-second default timeout. Foreign-load waits
   remain interruptible without an added timeout. Invalidation is centralized per domain, with
-  no Pub/Sub or invalidation count maps.
+  no Pub/Sub listener or invalidation count maps; the old JVM Pub/Sub invalidation mechanism was removed.
 - Successful results are linearized at the Redis fetch or successful load completion. Already-attached
   callers share the result even if Redis invalidation occurs before delivery; they do not all reread
   after successful loading or polling. Fresh calls after local load removal reread Redis.
