@@ -51,6 +51,7 @@ Memento version compatibility
 
 | Memento | Memento Redis |
 |---------|---------------|
+| 3.1.103 | 3.0.39        |
 | 3.0.x   | 3.0.x         |
 | 2.1.x   | 2.0.x         |
 | 2.0.x   | 1.0.x         |
@@ -123,9 +124,23 @@ All the relevant code is in `memento.redis` namespace. See docstrings.
 
 Creates an infinite cache for function `my-function` in Redis with Carmine connection `{}` (localhost).
 
+With Memento 3.1.103, you can also put Redis settings directly in `defmemo` metadata:
+
+```clojure
+(m/defmemo my-function
+  {mc/type mr/cache mr/conn {} mc/ttl [5 :m]}
+  [x]
+  (* 2 x))
+```
+
+Redis preserves secondary IDs and `do-not-cache` annotations when composed with other caches. A
+cache-level `mc/ret-fn` receives the unwrapped value; annotations from the original and transformed
+results are combined. Put `mc/ret-fn` inside the `mc/cache` map in `defmemo` metadata to configure it
+at the cache level.
+
 ## Connection configuration
 
-You must provide a Carmine connection in your cache configuration via key `memento.redis/cache`.
+You must provide a Carmine connection in your cache configuration via `mr/conn` (`:memento.redis/conn`).
 
 There are multiple forms that this cache parameter can take:
 - a map
@@ -168,7 +183,7 @@ If you specify combined config these settings go to cache config.
 ```clojure
 ;; entries from this function will be cached 1 minute 
 ;; but the cache that backs this will cache for 10 minutes in general
-(m/memo #'my-function {mc/ttl [1 :min]} {mc/type mr/cache mr/conn {} mc/ttl [10 :m]})
+(m/memo #'my-function {mc/ttl [1 :m]} {mc/type mr/cache mr/conn {} mc/ttl [10 :m]})
 ```
 
 ## Cache name

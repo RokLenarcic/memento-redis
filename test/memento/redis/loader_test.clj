@@ -267,7 +267,7 @@
           [ret redis-after load-after] (deliver-val l start "B" (c/do-not-cache :some))]
       (is (nil? (.getLoadMarker load)))
       ;;
-      (is (= :some ret))
+      (is (= (c/do-not-cache :some) ret))
       (is (= nil redis-after))
       (is (= nil load-after))))
   (testing "our load, finish with val"
@@ -286,9 +286,9 @@
           [_ _ redis-val load :as start] (start-load l "C")
           _ (car/wcar {} (car/del (util/test-key "C")))
           [ret redis-after load-after] (deliver-val l start "C" (c/do-not-cache :some))]
-      (is (nil? (.getLoadMarker load)))
-      (is (= nil redis-after))
-      (is (= :some ret))
+       (is (nil? (.getLoadMarker load)))
+       (is (= nil redis-after))
+       (is (= (c/do-not-cache :some) ret))
       (is (= nil load-after))))
   (testing "our load, marker has expired, finish with val"
     (let [l (create-loader)
@@ -401,8 +401,9 @@
 (deftest same-jvm-joiner-shares-stored-value-test
   (let [l (create-loader)
         k :coalesce-key
+        value (c/with-sec-id "VAL" ::coalesced)
         gate (promise)
-        s (Segment. (fn [] (deref gate 10000 :timeout) "VAL") nil "" {})
+        s (Segment. (fn [] (deref gate 10000 :timeout) value) nil "" {})
         loader-fut (future (.get l {} s nil (util/test-key k)))
         _ (Thread/sleep 200)
         first-load (load-for l k)
@@ -412,8 +413,8 @@
     (is (some? first-load))
     (is (identical? first-load joiner-load))
     (deliver gate :go)
-    (is (= "VAL" (deref loader-fut 5000 :loader-timeout)))
-    (is (= "VAL" (deref joiner-fut 5000 :joiner-timeout)))))
+    (is (= [value value] [(deref loader-fut 5000 :loader-timeout)
+                          (deref joiner-fut 5000 :joiner-timeout)]))))
 
 (deftest expired-marker-retries-on-same-load-test
   (doseq [no-cache? [false true]]
@@ -429,7 +430,8 @@
                                   (car/wcar {} (car/del k)))
                                 (if no-cache? (c/do-not-cache :retried) :retried)))
                             nil "" {})]
-      (is (= :retried (.get l {} segment nil k)))
+      (is (= (if no-cache? (c/do-not-cache :retried) :retried)
+             (.get l {} segment nil k)))
       (is (= 2 (count @loads)))
       (is (apply identical? @loads))
       (is (= 2 (count (set @markers))))

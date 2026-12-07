@@ -151,14 +151,15 @@ are raw byte arrays.
 | --- | --- | --- |
 | 1 | Observation-only miss (`load=0`) | `[null]` |
 | 2 | Matching active invalidation | `[null, invalidation-record-key-bytes]` |
-| 3 | Existing value or foreign load marker | `[1, value-or-marker-bytes, 0]` |
+| 3 | Existing value or foreign load marker | `[1, value-or-marker-bytes, legacy-indexed-flag]` |
 | 3 | Newly claimed miss | `[null, our-load-marker-bytes, validation-epoch]` |
 
 Callers must check for a two-element reply before interpreting slot 0 as hit/miss.
 For three-element replies, slot 0 indicates whether the key already existed; slot 1
 holds its value/marker or our newly installed marker. Slot 2 is the captured invalidation
-epoch only for a claimed miss, otherwise zero. An invalidation reply needs no epoch:
-the owner fetches again after waiting and captures an epoch if it claims a miss.
+epoch for a claimed miss. For an existing key, it is `1` if the value has a plain envelope
+and a reverse-index record from an older writer, and `0` otherwise. An invalidation reply
+needs no epoch: the owner fetches again after waiting and captures an epoch if it claims a miss.
 
 Lua `false` preserves a null element in the reply; Lua `nil` truncates an array reply.
 The observation-only miss explicitly returns `{false}` rather than relying on truncation.
@@ -167,6 +168,8 @@ The observation-only miss explicitly returns `{false}` rather than relying on tr
 - `fetch.lua` returns either a raw value envelope, a load marker, or a miss.
 - Java dispatches by the first byte.
 - `0x01` and `0x02` envelopes are decoded with `EntryEnvelope.readEnvelope`.
+- Indexed values without IDs in their envelope can still be returned, but are marked `do-not-cache`
+  when passed to other tiers so those tiers cannot store a copy that would miss invalidations.
 - `0x03` is treated as an in-flight foreign load.
 - Unknown discriminators are deleted defensively by `get`/shared dispatch to avoid livelock.
 - If active invalidations exist, `fetch.lua` checks their secondary indexes. A matching value is

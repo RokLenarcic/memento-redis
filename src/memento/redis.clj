@@ -108,7 +108,6 @@
   ::hit-detect?)
 
 (def ttl-fn
-  "Cache and function bind setting. Value is a function (fn [mount-config key value]). It allows that
-   you specify a function that decides TTL on per entry basis. It should return a duration, if nothing
-   is returned, the ttl/fade setting is used."
+  "Cache and function bind setting. The function (fn [segment key value]) receives the
+   unwrapped value and returns a duration. If it returns nil, the ttl/fade setting is used."
   ::ttl-fn)

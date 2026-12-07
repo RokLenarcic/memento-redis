@@ -146,7 +146,7 @@ public class Loader {
         }
         Object ret = null;
         if (ttlFn != null) {
-            ret = ttlFn.invoke(segment, key, v);
+            ret = ttlFn.invoke(segment, key, EntryMeta.unwrap(v));
         }
         if (ret == null) {
             ret = ttl;
@@ -169,7 +169,7 @@ public class Loader {
             } else if (o instanceof EntryMeta) {
                 EntryMeta em = (EntryMeta) o;
                 if (em.getV() instanceof IObj) {
-                    return new EntryMeta(markCachedMeta((IObj)em.getV()), em.isNoCache(), em.getSecIds());
+                    return EntryMeta.merge(em, markCachedMeta((IObj) em.getV()));
                 }
             }
         }
@@ -177,10 +177,29 @@ public class Loader {
     }
 
     private Object await(Object key, Load l) throws Throwable {
-        // Local joiners count as hits. unwrap and markCached preserve the absent
-        // sentinel so cancellation still triggers the caller's outer retry.
-        Object v = EntryMeta.unwrap(l.getPromise().await(key));
-        return markCached(v);
+        // Local joiners count as hits and need the same entry metadata as the owner.
+        return markCached(l.getPromise().await(key));
+    }
+
+    private static Object readEntry(IPersistentVector reply, byte[] raw) {
+        Object value = EntryEnvelope.readEnvelope(raw);
+        if (raw[0] == EntryEnvelope.TYPE_PLAIN) {
+            value = EntryMeta.unwrap(value);
+            if (((Number) reply.valAt(2)).longValue() == 1) {
+                // Older writers indexed loads in Redis without serializing their IDs.
+                // This value can be read but cannot safely be copied to another tier.
+                return EntryMeta.doNotCache(value);
+            }
+        }
+        return value;
+    }
+
+    private Object transformResult(ISeq args, Object result) {
+        if (result instanceof EntryMeta) {
+            EntryMeta original = (EntryMeta) result;
+            return EntryMeta.merge(original, retFn.invoke(args, original.getV()));
+        }
+        return retFn.invoke(args, result);
     }
 
     /**
@@ -237,20 +256,21 @@ public class Loader {
                         s.delEntry(conn, key);
                         continue;
                     }
-                    Object marked = markCached(EntryEnvelope.readEnvelope(raw));
-                    return p.deliver(marked) ? EntryMeta.unwrap(marked) : EntryMeta.absent;
+                    Object marked = markCached(readEntry(entry, raw));
+                    return p.deliver(marked) ? marked : EntryMeta.absent;
                 }
 
                 // Cache miss: fetch installed our marker and captured an epoch.
                 // Compute once for all local joiners, then validate before delivery.
                 newLoad.setValidationEpoch(((Number) entry.valAt(2)).longValue());
-                Object result = AFn.applyToHelper(segment.getF(), args);
+                IFn f = segment.getF();
+                Object result = f instanceof RestFn ? f.applyTo(args) : AFn.applyToHelper(f, args);
                 // User code may have ignored the cancellation interrupt.
                 if (p.isInvalid()) {
                     return EntryMeta.absent;
                 }
                 if (retFn != null) {
-                    result = retFn.invoke(args, result);
+                    result = transformResult(args, result);
                 }
                 Long writeExpiry = expiryMs(segment, key, result);
                 boolean isNoCache = false;
@@ -258,7 +278,6 @@ public class Loader {
                 if (result instanceof EntryMeta) {
                     EntryMeta em = (EntryMeta) result;
                     isNoCache = em.isNoCache();
-                    result = em.getV();
                     secIds = em.getSecIds();
                 }
                 IPersistentVector keys = completeLoadKeys(key, secIds);
@@ -352,7 +371,8 @@ public class Loader {
         }
         Throwable published;
         try {
-            published = retExFn == null ? failure : (Throwable) retExFn.invoke(args, failure);
+            Throwable transformed = retExFn == null ? null : (Throwable) retExFn.invoke(args, failure);
+            published = transformed == null ? failure : transformed;
         } catch (Throwable transformFailure) {
             if (transformFailure != failure) {
                 transformFailure.addSuppressed(failure);
@@ -366,7 +386,7 @@ public class Loader {
         try {
             Load localLoad = connMap(conn).get(key);
             if (localLoad != null) {
-                return EntryMeta.unwrap(localLoad.getPromise().getNow());
+                return localLoad.getPromise().getNow();
             }
             Long fadeMs = fadeMs(segment);
             IPersistentVector entry = s.fetchCachedEntry(conn, keysGenerator, key, fadeMs);
@@ -380,7 +400,7 @@ public class Loader {
                     return EntryMeta.absent;
                 }
                 if (EntryEnvelope.isEntryEnvelope(raw)) {
-                    return EntryMeta.unwrap(EntryEnvelope.readEnvelope(raw));
+                    return readEntry(entry, raw);
                 }
                 // Unknown / corrupt bytes: drop the key so we don't keep
                 // returning absent forever.

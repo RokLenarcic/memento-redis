@@ -188,6 +188,67 @@
 (deftest core-test
   (check-core-features #(memo % inf)))
 
+(defmemo metadata-configured
+  {mc/type mr/cache mr/conn {} mr/keygen util/test-keygen mc/key-fn vec mc/tags [::metadata]}
+  [x]
+  (inc x))
+
+(deftest root-metadata-configures-redis-test
+  (is (= [2 2 {[1] 2} [::metadata]]
+         [(metadata-configured 1)
+          (if-cached [v (metadata-configured 1)] v :miss)
+          (as-map #'metadata-configured)
+          (tags #'metadata-configured)])))
+
+(deftest redis-upstream-preserves-secondary-ids-test
+  (let [calls (atom 0)
+        upstream (create inf)
+        f (fn [x] (with-sec-id (swap! calls inc) [::upstream x]))
+        mount {mc/id ::upstream}
+        load-through (memo f mount (tiered {mc/type mc/caffeine} upstream))
+        hit-through (memo f mount (tiered {mc/type mc/caffeine} upstream))
+        consult (memo f mount (consulting {mc/type mc/caffeine} upstream))
+        funcs [load-through hit-through consult]]
+    (is (= [[1 1 1] [{[1] 1} {[1] 1} {[1] 1}] 1]
+           [(mapv #(% 1) funcs) (mapv as-map funcs) @calls]))
+    (memo-clear-sec-id! [::upstream 1])
+    (is (= [[{} {} {}] 2] [(mapv as-map funcs) (load-through 1)]))))
+
+(deftest redis-upstream-does-not-promote-legacy-indexed-values-test
+  (let [upstream (create inf)
+        mount {mc/id ""}
+        f (bind (constantly :fresh) mount upstream)
+        tier (memo (constantly :fresh) mount (tiered {mc/type mc/caffeine} upstream))
+        consult (memo (constantly :fresh) mount (consulting {mc/type mc/caffeine} upstream))]
+    (memo-add! f {[1] (with-sec-id :legacy ::legacy)})
+    ;; Older writers published 0x01 envelopes even when they created index records.
+    (util/add-entry (seq [1]) :legacy)
+    (is (= [:legacy :legacy {} {}] [(tier 1) (consult 1) (as-map tier) (as-map consult)]))
+    (memo-clear-sec-id! ::legacy)
+    (is (= :fresh (tier 1)))))
+
+(deftest tiered-do-not-cache-test
+  (let [local {mc/type mc/caffeine}
+        redis (assoc inf mc/ret-fn (fn [_ v] (:result v)))]
+    (are [cache-conf]
+      (let [calls (atom 0)
+            f (memo #(do-not-cache {:result (swap! calls inc)}) cache-conf)]
+        (= [1 2 {}] [(f) (f) (as-map f)]))
+      (tiered local redis)
+      (tiered redis local))))
+
+(deftest redis-return-transform-merges-secondary-ids-test
+  (let [local (assoc inf
+                     mc/ret-fn (fn [[id] v] (with-sec-id (:status v) [::local id]))
+                     mr/ttl-fn (fn [_ _ status] [(inc status) :s]))
+        f (memo (fn [id] (with-sec-id {:status 200} [::source id]))
+                (tiered local {mc/type mc/caffeine}))]
+    (is (= 200 (f 1)))
+    (memo-clear-sec-id! [::local 1])
+    (is (= [{} 200] [(as-map f) (f 1)]))
+    (memo-clear-sec-id! [::source 1])
+    (is (= {} (as-map f)))))
+
 (deftest memo-with-dropped-args
   ;; must use var to preserve metadata
   (let [mine (memo + (assoc inf mc/key-fn rest))]
@@ -605,6 +666,11 @@
     (is (identical? transformed (deref owner 3000 ::timeout)))
     (is (identical? transformed (deref joiner 3000 ::timeout)))))
 
+(deftest nil-ret-ex-fn-result-preserves-original-exception-test
+  (let [failure (ex-info "original failure" {})
+        f (memo (fn [] (throw failure)) {} (assoc inf mc/ret-ex-fn (constantly nil)))]
+    (is (identical? failure (try (f) (catch Throwable t t))))))
+
 (deftest replacing-indexed-entry-removes-old-membership-test
   (let [f (memo inc inf)]
     (memo-add! f {[1] (with-sec-id :old :old-id)})
@@ -690,7 +756,7 @@
 (deftest joiner-hit-mark-test
   ;; Joiners that block on RedisPromise.await must observe the same
   ;; :memento.redis/cached? hit-mark as direct-hit callers when hit-detect? is on.
-  (let [f (memo (fn [_] (Thread/sleep 500) {:v 1})
+  (let [f (memo (fn [_] (Thread/sleep 500) (with-sec-id {:v 1} ::hit))
                 (assoc inf mr/hit-detect? true))
         loader-fut (future (f 0))
         _ (Thread/sleep 50)

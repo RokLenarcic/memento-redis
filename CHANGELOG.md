@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.0.39
+
+- Upgraded to Memento `3.1.103`, including support for Redis settings at the root of `defmemo` metadata.
+- Redis passes secondary IDs and `do-not-cache` annotations through composed caches. Old indexed
+  values without IDs in their envelope remain readable and invalidatable in Redis, but are not copied
+  to another cache tier.
+- Cache-level `mc/ret-fn` and `mr/ttl-fn` now receive the unwrapped value. Return transformations
+  preserve result annotations.
+- A `nil` return from `mc/ret-ex-fn` keeps the original exception.
+
 ## 3.0.35
 
 ### Breaking Changes

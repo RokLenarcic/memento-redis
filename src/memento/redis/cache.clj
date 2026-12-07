@@ -30,7 +30,8 @@
     (let [{:keys [conn keygen]} fns
           c (conn)]
       (.invalidateByPred lookup c #(keys/segment-key? keygen cname segment %))
-      (util/del-keys-by-pattern c (keys/segment-wildcard-key keygen cname segment))))
+      (util/del-keys-by-pattern c (keys/segment-wildcard-key keygen cname segment))
+      this))
   (invalidate [this segment args]
     (let [{:keys [conn key-fn]} fns
           c (conn)
