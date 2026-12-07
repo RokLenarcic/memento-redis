@@ -12,10 +12,10 @@
 (use-fixtures :each util/fixture-wipe)
 
 (defn- await-registration! [^Load load wait]
-  (let [deadline (+ (System/nanoTime) 3000000000)]
+  (let [start (System/nanoTime)]
     (loop []
-       (when-not (identical? wait (.getMaintenanceWait load))
-        (when (>= (System/nanoTime) deadline)
+      (when-not (identical? wait (.getMaintenanceWait load))
+        (when (>= (unchecked-subtract (System/nanoTime) start) 3000000000)
           (throw (ex-info "Invalidation wait was not registered" {})))
         (Thread/sleep 1)
         (recur)))))

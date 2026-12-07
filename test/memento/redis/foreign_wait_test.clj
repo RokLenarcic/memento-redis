@@ -14,10 +14,10 @@
 (use-fixtures :each util/fixture-wipe)
 
 (defn- eventually! [pred]
-  (let [deadline (+ (System/nanoTime) 3000000000)]
+  (let [start (System/nanoTime)]
     (loop []
       (or (pred)
-          (if (< (System/nanoTime) deadline)
+          (if (< (unchecked-subtract (System/nanoTime) start) 3000000000)
             (do (Thread/sleep 1) (recur))
             (throw (ex-info "Timed out waiting for worker state" {})))))))
 

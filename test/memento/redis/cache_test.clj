@@ -435,10 +435,10 @@
               joiner (Thread. ^Runnable #(deliver result (try (f 0) (catch Throwable t t))))]
           (try
             (.start joiner)
-            (let [deadline (+ (System/nanoTime) 3000000000)]
+            (let [start (System/nanoTime)]
               (loop []
                 (when (and (not= java.lang.Thread$State/WAITING (.getState joiner))
-                           (< (System/nanoTime) deadline))
+                           (< (unchecked-subtract (System/nanoTime) start) 3000000000))
                   (Thread/sleep 1)
                   (recur))))
             (is (= java.lang.Thread$State/WAITING (.getState joiner)))
