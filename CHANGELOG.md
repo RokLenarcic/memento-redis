@@ -1,7 +1,9 @@
 # Changelog
 
-## 3.0.39
+## 3.0.40
 
+- Upgraded Carmine to `3.8.0`.
+- Declared Timbre `6.8.0` directly because the upgraded Carmine no longer includes it transitively.
 - Upgraded to Memento `3.1.103`, including support for Redis settings at the root of `defmemo` metadata.
 - Redis passes secondary IDs and `do-not-cache` annotations through composed caches. Old indexed
   values without IDs in their envelope remain readable and invalidatable in Redis, but are not copied

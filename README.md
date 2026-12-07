@@ -51,7 +51,7 @@ Memento version compatibility
 
 | Memento | Memento Redis |
 |---------|---------------|
-| 3.1.103 | 3.0.39        |
+| 3.1.103 | 3.0.40        |
 | 3.0.x   | 3.0.x         |
 | 2.1.x   | 2.0.x         |
 | 2.0.x   | 1.0.x         |
