@@ -2,7 +2,8 @@
  :deps/prep-lib {:alias :build
                  :fn compile-java
                  :ensure "target/classes"}
-  :deps {org.clojars.roklenarcic/memento {:mvn/version "3.1.104"}
+  :deps {org.clojure/clojure {:mvn/version "1.11.4"}
+         org.clojars.roklenarcic/memento {:mvn/version "3.1.104"}
          com.taoensso/carmine {:mvn/version "3.8.0"}}
 
  :aliases {:dev {:extra-paths ["test"]
