@@ -12,12 +12,50 @@ public abstract class MaintenanceWait {
     private final CountDownLatch ready = new CountDownLatch(1);
     private volatile Throwable failure;
 
-    private static long positiveLongProperty(String name, long defaultValue) {
-        long value = Long.getLong(name, defaultValue);
+    public static long positiveLongProperty(String name, long defaultValue) {
+        String raw = System.getProperty(name);
+        long value;
+        if (raw == null) {
+            value = defaultValue;
+        } else {
+            try {
+                value = Long.parseLong(raw);
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException(name + " must be a positive integer, got: " + raw, e);
+            }
+        }
         if (value <= 0) {
             throw new IllegalArgumentException(name + " must be positive");
         }
         return value;
+    }
+
+    public static int positiveIntProperty(String name, int defaultValue) {
+        int value = intProperty(name, defaultValue);
+        if (value <= 0) {
+            throw new IllegalArgumentException(name + " must be positive");
+        }
+        return value;
+    }
+
+    public static int minIntProperty(String name, int defaultValue, int minimum) {
+        int value = intProperty(name, defaultValue);
+        if (value < minimum) {
+            throw new IllegalArgumentException(name + " must be at least " + minimum);
+        }
+        return value;
+    }
+
+    private static int intProperty(String name, int defaultValue) {
+        String raw = System.getProperty(name);
+        if (raw == null) {
+            return defaultValue;
+        }
+        try {
+            return Integer.parseInt(raw);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(name + " must be a positive integer, got: " + raw, e);
+        }
     }
 
     public synchronized void complete(Throwable failure) {
@@ -52,13 +90,13 @@ public abstract class MaintenanceWait {
     }
 
     public static final class InvalidationRecord extends MaintenanceWait {
-        private final Object key;
+        private final byte[] key;
 
-        public InvalidationRecord(Object key) {
+        public InvalidationRecord(byte[] key) {
             this.key = key;
         }
 
-        public Object getKey() {
+        public byte[] getKey() {
             return key;
         }
 

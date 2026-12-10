@@ -1,5 +1,48 @@
 # Changelog
 
+## 3.1.x
+
+See the [Upgrade Guide](doc/upgrade.md#upgrading-to-31x) before upgrading from 3.0.x: a coordinated
+stop is required across the 3.0 -> 3.1 boundary, the default cache starts cold, and old 3.0 keys
+must be cleared with the 3.0 `memento.redis/nuke!!` helper before cutover (the 3.1 `nuke!!` only
+sees the new key format).
+
+### Breaking Changes
+
+- Requires Memento `3.1.104` or later.
+- **Canonical binary key and digest format:** Default Redis keys (`default-keys-generator`) and
+  `memento.redis/sha1` / `memento.redis/sha256` now use a self-delimiting canonical encoding
+  matching Clojure `=`, with automatic LZ4 compression on argument and secondary-ID tails over 8 KB.
+  Existing 3.0 keys and digest-based keys will not match 3.1 lookups or invalidations.
+- `memento.redis.load_marker_fade` must now be at least `5` seconds (default `5`), and
+  `memento.redis.daemon_interval` is validated against one third of both
+  `memento.redis.load_marker_fade` and `memento.redis.active_invalidation_fade`.
+
+### Improvements & Fixes
+
+- Equal argument sequences, nested collections, numbers, metadata-bearing values, and secondary IDs
+  now produce identical Redis keys and digests across direct calls, `apply`, `if-cached`,
+  `memo-add!`, `memo-clear!`, `memo-clear-sec-id!`, and `with-invalidation`.
+- Segment and cache clears now apply the `KeysGenerator` ownership predicate before deleting
+  scanned keys, and local load invalidation uses Clojure truthiness; default ownership predicates
+  hoist prefix encoding per scan.
+- Secondary-ID epoch history is bounded (default 16,384 fields per domain with a safe pruning cutoff),
+  and Lua scripts batch large index/invalidation operations for improved performance and stability.
+- `memento.redis/remove-load-markers!` now cancels in-flight local loads cleanly without stranding
+  waiting callers and attempts cleanup across all connections before reporting failures.
+- Dynamic `mr/conn` pool replacement updates invalidation and cleanup domains automatically by
+  normalized Redis target, `nil` dynamic connections bypass caching cleanly, and
+  `memento.redis/retire-conn!` unregisters permanently shut-down Redis connections.
+- `memento.redis/nuke!!` and `memento.redis/retire-conn!` now traverse composed caches (`tiered`,
+  `consulting`, `daisy`) and act on every Redis tier found.
+- `if-cached` now applies `mr/hit-detect?` metadata on hits and restores external thread
+  interruption if a Redis/pool borrow is interrupted.
+- External thread interruption is preserved across load-marker abandonment so cleanup can delete
+  the Redis marker cleanly without consuming the caller's interrupt flag.
+- `complete-load` only registers a secondary-index namespace for periodic cleanup when Redis
+  actually stores the entry.
+- Java compilation now uses `--release 11` and a default basis without pulling in test dependencies.
+
 ## 3.0.40
 
 - Upgraded Carmine to `3.8.0`.
@@ -72,7 +115,7 @@
   process configured with the same Redis connection and key generator as
   the cache (once per distinct connection / `:memento.redis/keygen`). Do
   not run 1.x and 2.0.x writers against the same Redis keyspace
-  concurrently. See the README "Upgrade Note" section for details.
+  concurrently. See the [Upgrade Guide](doc/upgrade.md) for details.
 - Requires Memento 2.1.74 or later.
 - Cached `nil` values now round-trip correctly and remain visible in `as-map`.
 - `if-cached` no longer blocks on in-flight loads and no longer rethrows

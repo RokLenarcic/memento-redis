@@ -2,6 +2,7 @@ package memento.redis.poll;
 
 import memento.base.EntryMeta;
 
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
@@ -12,7 +13,8 @@ public final class RedisPromise {
     private static final AltResult NIL = new AltResult(null);
     private static final int AVAILABLE = 0;
     private static final int INTERRUPTING = 1;
-    private static final int COMPLETE = 2;
+    private static final int INTERRUPTED = 2;
+    private static final int COMPLETE = 3;
     @SuppressWarnings("rawtypes")
     private static final AtomicReferenceFieldUpdater<RedisPromise, Object> RESULT =
             AtomicReferenceFieldUpdater.newUpdater(RedisPromise.class, Object.class, "result");
@@ -67,11 +69,45 @@ public final class RedisPromise {
     }
 
     public void invalidate() {
-        result = EntryMeta.absent;
+        Object previous = RESULT.getAndUpdate(this, current ->
+                current instanceof Aborted ? current : EntryMeta.absent);
+        if (!(previous instanceof Aborted)) {
+            interruptOwner(true);
+        }
+    }
+
+    boolean abort(CancellationException failure) {
+        if (!RESULT.compareAndSet(this, null, new Aborted(failure))) {
+            return false;
+        }
+        ready.countDown();
+        return true;
+    }
+
+    CancellationException abortFailure() {
+        Object current = result;
+        if (current instanceof Aborted) {
+            return (CancellationException) ((AltResult) current).failure;
+        }
+        return null;
+    }
+
+    boolean isStopped() {
+        Object current = result;
+        return current == EntryMeta.absent || current instanceof Aborted;
+    }
+
+    void interruptOwner(boolean allowSelfInterrupt) {
         Thread thread = owner;
-        if (thread != null && STATE.compareAndSet(this, AVAILABLE, INTERRUPTING)) {
-            thread.interrupt();
-            state = COMPLETE;
+        if (thread != null && (allowSelfInterrupt || thread != Thread.currentThread())
+                && STATE.compareAndSet(this, AVAILABLE, INTERRUPTING)) {
+            int nextState = COMPLETE;
+            try {
+                thread.interrupt();
+                nextState = INTERRUPTED;
+            } finally {
+                state = nextState;
+            }
         }
     }
 
@@ -79,28 +115,39 @@ public final class RedisPromise {
         return result == EntryMeta.absent;
     }
 
-    public void releaseResult() {
-        if (!STATE.compareAndSet(this, AVAILABLE, COMPLETE)) {
-            while (state == INTERRUPTING) {
-                Thread.onSpinWait();
-            }
-            if (owner == Thread.currentThread()) {
-                Thread.interrupted();
-            }
+    // Owner only: stop cancellation interrupts before doing cleanup I/O.
+    void finishOwnerInterrupts() {
+        if (STATE.compareAndSet(this, AVAILABLE, COMPLETE)) {
+            return;
         }
-        // An invalidator can release joiners, but the owner must clean up its
-        // own interrupt when it exits the load.
+        while (state == INTERRUPTING) {
+            Thread.onSpinWait();
+        }
+        if (state == INTERRUPTED) {
+            Thread.interrupted();
+            state = COMPLETE;
+        }
+    }
+
+    public void releaseResult() {
         if (owner == Thread.currentThread()) {
+            finishOwnerInterrupts();
             owner = null;
         }
         ready.countDown();
     }
 
-    private static final class AltResult {
+    private static class AltResult {
         private final Throwable failure;
 
         private AltResult(Throwable failure) {
             this.failure = failure;
+        }
+    }
+
+    private static final class Aborted extends AltResult {
+        private Aborted(CancellationException failure) {
+            super(failure);
         }
     }
 }

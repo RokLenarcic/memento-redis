@@ -4,7 +4,7 @@
             [org.corfield.build :as bb]))
 
 (def lib 'org.clojars.roklenarcic/memento-redis)
-(def version (format "3.0.%s" (b/git-count-revs nil)))
+(def version (format "3.1.%s" (b/git-count-revs nil)))
 (def java-src-dir "java")
 
 (defn add-defaults [opts]
@@ -13,8 +13,8 @@
 (defn compile-java [{:keys [basis class-dir target] :as opts}]
   (-> opts
       add-defaults
-      (assoc :javac-opts ["-source" "11" "-target" "11"]
-             :basis     (or basis (b/create-basis {:aliases [:test]}))
+      (assoc :javac-opts ["--release" "11"]
+             :basis     (or basis (b/create-basis))
              :src-dirs [java-src-dir]
              :class-dir (bb/default-class-dir class-dir target))
       b/javac)

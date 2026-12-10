@@ -20,3 +20,11 @@
     (zipmap (range 5) (range 5))
     (u/del-keys-by-pattern {} "TEST:*")
     (is (= {} (u/kv-by-pattern {} "TEST:*" #(subs % 5))))))
+
+(deftest del-keys-by-pattern-with-predicate-test
+  (testu/with-kv "TEST:" {"keep" "kept" "drop" "removed"}
+    (u/del-keys-by-pattern {} "TEST:*" #(re-find #":missing$" %))
+    (is (= {"keep" "kept" "drop" "removed"}
+           (u/kv-by-pattern {} "TEST:*" #(subs % 5))))
+    (u/del-keys-by-pattern {} "TEST:*" #(re-find #":drop$" %))
+    (is (= {"keep" "kept"} (u/kv-by-pattern {} "TEST:*" #(subs % 5))))))

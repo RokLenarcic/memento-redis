@@ -21,8 +21,13 @@ loads that overlap the interval are rejected at completion time.
 
 ## Redis Keys
 
+See the `memento.redis.keys` and `memento.redis.canonical` namespace docstrings for the default
+binary key wire shapes (version 1, Carmine `0x00 0x3C` binary framing, canonical uncompressed
+self-delimiting prefixes, canonical LZ4-capable tails).
+
 - `epoch_key`: key-generator-scoped Redis string incremented by start and finalize.
-- `sec_id_epochs_key`: Redis hash mapping each secondary-index key to its latest invalidation epoch.
+- `sec_id_epochs_key`: Redis hash of recent invalidation epochs, with up to 16,384 secondary-ID
+  fields and one cutoff field named after the hash key itself.
 - `active_invalidation_records_key`: Redis set containing individually leased active-invalidation records.
 - `indexes_key`: key-generator-scoped Redis set containing secondary-index set keys.
 - `id_key`: Redis set for one secondary ID, containing associated reverse-index keys.
@@ -84,7 +89,7 @@ Lua scripts classify load markers by checking byte 1 for `0x03`. Java uses `Load
 `sec-index-finalize.lua` is authoritative for already-stored indexed values:
 
 1. Increment `epoch_key`.
-2. For each invalidated `id_key`, write the new epoch into `sec_id_epochs_key`.
+2. Record the new epoch for the invalidated IDs, pruning `sec_id_epochs_key` if it exceeds its limit.
 3. Read and deduplicate the reverse-index keys from all invalidated secondary-index sets.
 4. Read each reverse hash once and verify that it still owns at least one invalidated ID. A stale
    forward membership cannot delete an entry that has since been replaced with different IDs.
@@ -94,6 +99,19 @@ Lua scripts classify load markers by checking byte 1 for `0x03`. Java uses `Load
 
 Redis executes the script atomically. No other Redis command observes a partially-cleaned index. Therefore, an already-stored indexed entry should be gone after invalidation completes.
 
+The finalizer deliberately avoids reading each entry key before deletion. If an indexed value expires
+or is cleared and a new load claims its key before the old reverse index is cleaned up, invalidating
+the old ID can delete the new load's marker. The loader checks that it still owns the marker before
+publishing, so it retries even if the result would have used different secondary IDs. This trades
+occasional recomputation for one fewer Redis key lookup per eviction candidate.
+
+Start and finalize use the same history limit. When a transition fills the history beyond the limit,
+the script discards the previous per-ID fields, keeps the current transition's IDs, and sets the
+cutoff to the preceding epoch. If the transition itself exceeds the limit, it keeps only the cutoff,
+set to the current epoch. The cutoff is an upper bound on discarded epochs, so both cases are safe
+even for loads whose markers have been refreshed for a long time. Active invalidation records and
+stored-entry deletion still use the full list of IDs.
+
 ## In-Flight Load Rejection
 
 Secondary-index deletion cannot remove a value that has not been written yet. Secondary-ID epochs catch that race.
@@ -102,9 +120,12 @@ Flow:
 
 1. `fetch.lua` claims a missing key with a load marker and returns the current `epoch_key` as `validation_epoch`.
 2. The user function runs and eventually returns an indexed value.
-3. `finish-load-w-sec.lua` checks each returned ID's epoch in `sec_id_epochs_key`.
-4. If any secondary ID is active, or its transition epoch is newer than `validation_epoch`, the load is stale.
-5. For a completed invalidation, the script deletes the marker and returns `-1`. For an active interval it returns `-2` and retains the marker while the owner waits.
+3. `finish-load-w-sec.lua` checks whether any returned ID is active. If so, it returns `-2` and
+   retains the marker while the owner waits.
+4. Otherwise it checks the cutoff and the returned IDs' epochs in `sec_id_epochs_key`. If
+   `validation_epoch` is older than the cutoff or any matching transition epoch, the script deletes
+   the marker and returns `-1`. A load older than the cutoff can retry even if its IDs were unrelated.
+5. Indexed `do-not-cache` results use the same validation in `abandon-load-w-sec.lua` before release.
 6. `Loader.get` discards the stale computation and retries on the same local `Load`; its
    `RedisPromise` remains pending, so local joiners continue waiting for the final result.
 
@@ -172,8 +193,10 @@ The observation-only miss explicitly returns `{false}` rather than relying on tr
   when passed to other tiers so those tiers cannot store a copy that would miss invalidations.
 - `0x03` is treated as an in-flight foreign load.
 - Unknown discriminators are deleted defensively by `get`/shared dispatch to avoid livelock.
-- If active invalidations exist, `fetch.lua` checks their secondary indexes. A matching value is
-  withheld until the interval ends; `ifCached` reports it as absent immediately.
+- For indexed values, if active invalidations exist, `fetch.lua` checks whether any of the
+  entry's secondary IDs appear in an active invalidation record. A matching value is
+  withheld until the interval ends; `ifCached` reports it as absent immediately. Plain values
+  skip the active-invalidation scan.
 
 Reads do not compare epochs because stored indexed entries do not carry write epochs. Secondary-index deletion handles stored stale entries; `finish-load-w-sec.lua` handles stale in-flight loads.
 
@@ -206,7 +229,9 @@ This means:
 Every write first removes the entry's prior reverse-index memberships. Indexed writes then create a
 new reverse record and add it to each secondary-ID set. This prevents a stale index pointer from
 blocking or deleting a replacement value with different secondary IDs. `put-value-w-sec.lua` does
-not touch epochs; explicit indexed writes are immediately indexed.
+not touch epochs; explicit indexed writes are immediately indexed, except when an active
+invalidation matches any of their secondary IDs, in which case the write (`memo-add!`) is silently
+discarded (returning `-2` without writing the entry or modifying its indexes).
 
 ## Maintenance Path
 
@@ -225,7 +250,7 @@ For `MaintenanceWait.InvalidationRecord` and `MaintenanceWait.SecondaryIds` wait
 
 - maintenance snapshots registered waits and groups them by connection and active-record-set key;
 - record keys are deduplicated by their wire bytes, and secondary-index keys are deduplicated across loads;
-- `invalidation-statuses.lua` checks all distinct watched keys in one atomic observation per domain, scanning active records once for all secondary-ID waits. It uses loops rather than `unpack`, including for large input sets;
+- `invalidation-statuses.lua` checks all distinct watched keys in one atomic observation per domain, adapting between `HKEYS` and batched `HMGET` based on record vs. watched-ID cardinality and using bounded batches for large input sets;
 - cached-hit waits watch the record returned by fetch; completion waits watch all their secondary IDs, so overlapping intervals continue to block them;
 - only the same `Load` and wait descriptor observed before polling may be signaled; replacement loads are untouched;
 - polling failures are delivered to affected owners for their normal exception handling, not treated as completed invalidations;
@@ -239,8 +264,7 @@ For `MaintenanceWait.ForeignLoad` waits and load-marker refresh:
 - Refresh snapshots include only non-null candidate/owned markers. `refresh-load-markers.lua`
   checks token equality in Redis before extending a lease.
 - Foreign waiters are tracked as `[entry-key, Load, MaintenanceWait]` tuples.
-- `cached-entries.lua` returns only status codes: `0` for a load marker, `1` for a value, and `2`
-  for an absent key. It never returns the value bytes.
+- `cached-entries.lua` inspects only byte 1 via `GETRANGE 0 0` and returns 1-based indices only for keys that are no longer load markers (value present or key absent), omitting still-loading keys and never copying value bytes.
 - Clojure returns the original request tuples for terminal statuses. Maintenance signals a wait
   only if both the `Load` and `MaintenanceWait` still match the registered objects. Stale snapshots
   cannot wake replacement loads or replacement waits.
@@ -254,28 +278,35 @@ For secondary indexes, the daemon samples index sets and detects reverse records
 missing or whose referenced cache entry no longer exists. Once it finds one, it removes that reverse
 record from all of its secondary indexes, then deletes empty secondary-index sets. Current writes
 and invalidation remove obsolete memberships eagerly; this maintenance handles metadata left by
-normal Redis expiry or cache-key deletion. If more than 20% of sampled memberships are expired, the
-daemon immediately takes another sample so cleanup adapts to large cache wipes.
+normal Redis expiry or cache-key deletion. Cleanup runs off the polling thread with at most one pass
+in flight; if more than 20% of sampled memberships are expired, the cleanup pass immediately takes
+another sample so large cache wipes still drain without delaying lease refreshes or waiter polling.
 
 No read-time epoch check happens in maintenance; the same stored-entry invariant applies.
 
 ## Backend Invalidation Lifecycle
 
-Invalidation is centralized per Redis connection/secondary-index domain, not per cache instance.
-Memento invokes Redis through backend-owned start and finalize phases. Redis snapshots every
-registered connection/key-generator domain during start and creates an individually leased record
-containing the affected secondary-index keys. Secondary indexes span all cache names in that domain;
-cache names isolate entry keys and cache-level clearing only. Finalize atomically advances the per-ID
-epoch, optionally deletes matching entries, and releases the record. Advancing the epoch even when a
-failed write finalizes without deletion ensures loads detect an interval after its active record has
-already cleared. Separate records allow overlapping invalidations of the same ID, and their leases
-prevent a dead process from leaving a permanent lockout.
+Invalidation is centralized per Redis target database (`host`/`port`/`db`) and secondary-index
+namespace, separate from the Carmine connection pool used to reach it. Memento invokes Redis
+through backend-owned start and finalize phases. Redis snapshots every registered
+target/key-generator pair during start and creates an individually leased record containing the
+affected secondary-index keys. Secondary indexes span all cache names in that target/namespace;
+cache names isolate entry keys and cache-level clearing only. Finalize atomically advances the
+per-ID epoch, optionally deletes matching entries, and releases the record. Advancing the epoch
+even when a failed write finalizes without deletion ensures loads detect an interval after its
+active record has already cleared. Separate records allow overlapping invalidations of the same
+ID, and their leases prevent a dead process from leaving a permanent lockout.
 
-Connection functions that rotate between Redis databases register each domain when it is
-observed. A database that has never been returned in the current process cannot be discovered
-or invalidated until it is first observed; applications should use stable connection domains
-or explicitly create one cache configuration per domain. Cache construction resolves and registers
-its initial connection so a write-only invalidator process participates without a prior cache call.
+Replacing a closed Carmine connection pool for the same Redis target database updates the
+registered connection in place (including lazily from live `mr/conn` providers if invalidation or
+cleanup runs before the next cache call). When a dynamic `mr/conn` returns `nil`, caching is
+bypassed and no connection is registered. Connection functions that switch between distinct Redis
+databases register each target when it is observed; a database that has never been returned in the
+current process cannot be discovered or invalidated until it is first observed. Cache construction
+resolves and registers its initial non-nil connection so a write-only invalidator process
+participates without a prior cache call. When a Redis connection is permanently shut down, call
+`memento.redis/retire-conn!` to remove all registrations for that target database across all key
+generators so closed pools do not break unrelated invalidations or maintenance.
 
 `MaintenanceWait.InvalidationRecord` and `MaintenanceWait.SecondaryIds` waits are interruptible and
 fail after one minute by default with a diagnostic for a leaked or self-owned invalidation. Configure

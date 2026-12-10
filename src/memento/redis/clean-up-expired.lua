@@ -17,9 +17,9 @@ local function call_in_batches(command, key, values)
   end
 end
 
-local function delete_in_batches(values)
+local function unlink_in_batches(values)
   for i = 1, #values, batch_size do
-    redis.call('del', unpack(values, i, math.min(i + batch_size - 1, #values)))
+    redis.call('unlink', unpack(values, i, math.min(i + batch_size - 1, #values)))
   end
 end
 
@@ -73,22 +73,35 @@ for i = 1, #reverse_keys do
   end
 end
 
--- All-live and all-expired batches need only one EXISTS; only mixed batches
--- require individual checks. Bound unpack even when callers increase the sample.
+local function add_stale_entry(entry)
+  local reverses = entry_reverses[entry]
+  for j = 1, #reverses do
+    stale_reverses[#stale_reverses + 1] = reverses[j]
+  end
+end
+
+-- All-live and all-expired ranges need only one EXISTS; mixed ranges binary-split
+-- by querying the left half and inferring the right half's count by subtraction.
+local function collect_missing_entries(first, last, present)
+  if present == 0 then
+    for i = first, last do
+      add_stale_entry(entry_keys[i])
+    end
+    return
+  end
+  if present == last - first + 1 then
+    return
+  end
+  local mid = math.floor((first + last) / 2)
+  local left_present = redis.call('exists', unpack(entry_keys, first, mid))
+  collect_missing_entries(first, mid, left_present)
+  collect_missing_entries(mid + 1, last, present - left_present)
+end
+
 for first = 1, #entry_keys, batch_size do
   local last = math.min(first + batch_size - 1, #entry_keys)
   local present = redis.call('exists', unpack(entry_keys, first, last))
-  if present < last - first + 1 then
-    for i = first, last do
-      local entry = entry_keys[i]
-      if present == 0 or redis.call('exists', entry) == 0 then
-        local reverses = entry_reverses[entry]
-        for j = 1, #reverses do
-          stale_reverses[#stale_reverses + 1] = reverses[j]
-        end
-      end
-    end
-  end
+  collect_missing_entries(first, last, present)
 end
 
 -- Delete reverse records before removing their set memberships. HKEYS still
@@ -107,8 +120,8 @@ for i = 1, #stale_reverses do
   -- If the reverse record remains, all of its memberships are stale because its
   -- value is gone. Remove them now instead of rediscovering them in later samples.
   local reverse_fields = redis.call('hkeys', reverse)
-  for i = 1, #reverse_fields do
-    local index = reverse_fields[i]
+  for j = 1, #reverse_fields do
+    local index = reverse_fields[j]
     if index ~= entry_field and not sampled_indexes[index] then
       add_removal(removals, index, reverse)
     end
@@ -116,7 +129,7 @@ for i = 1, #stale_reverses do
 end
 
 -- Remove stale reverse hashes, then their memberships and now-empty index sets.
-delete_in_batches(stale_reverses)
+unlink_in_batches(stale_reverses)
 
 for index, members in pairs(removals) do
   call_in_batches('srem', index, members)

@@ -11,20 +11,22 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class Loader {
 
+    private static final System.Logger LOG = System.getLogger(Loader.class.getName());
+
     /**
-     * How long before a load marker fades. This is to prevent JVM exiting or dying from leaving LoadMarkers
-     * in Redis indefinitely, causing everyone to block on that key forever. This time is refreshed every
-     * second by a daemon thread, however a long GC will cause LoadMarkers to fade when they shouldn't.
-     *
-     *   Adjust this setting appropriately via memento.redis.load_marker_fade system property.
-     *
+     * Load marker lifetime in seconds. The daemon refreshes the lease roughly once per second.
+     * The memento.redis.load_marker_fade system property defaults to 5 seconds and must be
+     * at least 5 seconds to allow for pauses between refreshes.
      */
-    public static final int LOAD_MARKER_FADE_SEC = Integer.getInteger("memento.redis.load_marker_fade", 5);
-    public static final long INVALIDATION_POLL_MS = Long.getLong("memento.redis.invalidation_poll", 40L);
+    public static final int LOAD_MARKER_FADE_SEC =
+            MaintenanceWait.minIntProperty("memento.redis.load_marker_fade", 5, 5);
+    public static final long INVALIDATION_POLL_MS =
+            MaintenanceWait.positiveLongProperty("memento.redis.invalidation_poll", 40L);
 
 
     private final Object keysGenerator;
@@ -42,6 +44,7 @@ public class Loader {
     private final ConcurrentHashMap<Object, ConcurrentHashMap<Object, Load>> maint;
 
     public Loader(Object keysGenerator, IFn retFn, IFn retExFn, Object ttl, Object fade, IFn ttlFn, boolean doHitDetection, ConcurrentHashMap<Object, ConcurrentHashMap<Object, Load>> maint, LoaderSupport s) {
+        validateExpiryConf(ttl, fade, ttlFn);
         this.keysGenerator = keysGenerator;
         this.retFn = retFn;
         this.retExFn = retExFn;
@@ -73,6 +76,9 @@ public class Loader {
             Object value = e.val();
             IPersistentSet secIds = secIds(value);
             Long expire = expiryMs(segment, key, value);
+            if (expire != null && expire <= 0) {
+                continue;
+            }
             if (secIds != null && secIds.count() > 0) {
                 s.putValue(conn, keysGenerator, key, value, expire);
             } else {
@@ -116,11 +122,32 @@ public class Loader {
         }
     }
 
+    private static final Keyword ttlFnKw = Keyword.intern("memento.redis", "ttl-fn");
+    private static final Keyword cachedKw = Keyword.intern("memento.redis", "cached?");
+    private static final Keyword valKw = Keyword.intern("val");
+
+    private static void validateExpiryConf(Object ttl, Object fade, Object ttlFn) {
+        if (fade != null && (ttl != null || ttlFn != null)) {
+            IPersistentMap conf = PersistentHashMap.EMPTY;
+            conf = conf.assoc(Durations.fadeKw, fade);
+            if (ttl != null) {
+                conf = conf.assoc(Durations.ttlKw, ttl);
+            }
+            if (ttlFn != null) {
+                conf = conf.assoc(ttlFnKw, ttlFn);
+            }
+            throw new ExceptionInfo(
+                    "Wrong configuration key combination: Fade cannot be combined with TTL or ttl-fn.",
+                    RT.map(valKw, conf));
+        }
+    }
+
     private Long fadeMs(Segment segment) {
         IPersistentMap segmentConf = segment.getConf();
         IFn ttlFn = (IFn) segmentConf.valAt(ttlFnKw);
         Object fade = segmentConf.valAt(Durations.fadeKw);
         Object ttl = segmentConf.valAt(Durations.ttlKw);
+        validateExpiryConf(ttl, fade, ttlFn);
         Object ret;
         if (ttlFn == null && fade == null && ttl == null) {
             ret = this.fade;
@@ -130,15 +157,13 @@ public class Loader {
         return ret == null ? null : Durations.millis(ret);
     }
 
-    private static final Keyword ttlFnKw = Keyword.intern("memento.redis", "ttl-fn");
-    private static final Keyword cachedKw = Keyword.intern("memento.redis", "cached?");
-
     public Long expiryMs(Segment segment, Object key, Object v) {
         IPersistentMap segmentConf = segment.getConf();
 
         IFn ttlFn = (IFn) segmentConf.valAt(ttlFnKw);
         Object fade = segmentConf.valAt(Durations.fadeKw);
         Object ttl = segmentConf.valAt(Durations.ttlKw);
+        validateExpiryConf(ttl, fade, ttlFn);
         if (ttlFn == null && fade == null && ttl == null) {
             ttlFn = this.ttlFn;
             fade = this.fade;
@@ -204,15 +229,20 @@ public class Loader {
 
     /**
      * One local owner retries Redis claims and maintenance waits while joiners await
-     * its final result. Cancellation returns {@link EntryMeta#absent} for an outer retry.
+     * its final result. Invalidation returns {@link EntryMeta#absent} for an outer retry;
+     * shutdown cancellation fails the call.
      * Redis-level retries keep the same promise pending; only a final result, failure,
      * or local cancellation releases joiners.
      */
     public Object get(Object conn, Segment segment, ISeq args, Object key) throws Throwable {
         // Join an existing local owner, or become the owner of all Redis retries.
-        Load newLoad = new Load(keysGenerator);
         ConcurrentHashMap<Object, Load> loads = connMap(conn);
-        Load prevLoad = loads.putIfAbsent(key, newLoad);
+        Load prevLoad = loads.get(key);
+        if (prevLoad != null) {
+            return await(key, prevLoad);
+        }
+        Load newLoad = new Load(keysGenerator, null);
+        prevLoad = loads.putIfAbsent(key, newLoad);
         if (prevLoad != null) {
             return await(key, prevLoad);
         }
@@ -222,20 +252,23 @@ public class Loader {
         try {
             p.ownerThread();
             Long readFade = fadeMs(segment);
-            while (!p.isInvalid()) {
+            while (!p.isStopped()) {
                 newLoad.prepareFetch();
+                if (p.isStopped()) {
+                    return EntryMeta.absent;
+                }
                 IPersistentVector entry = s.fetchEntry(conn, key, newLoad,
-                        LOAD_MARKER_FADE_SEC * 1000, readFade);
+                        LOAD_MARKER_FADE_SEC * 1000L, readFade);
                 // Cancellation may race with fetch, even if it successfully claimed a
                 // marker. The finally block cleans up any claim before this owner exits.
-                if (p.isInvalid()) {
+                if (p.isStopped()) {
                     return EntryMeta.absent;
                 }
                 // Read blocked by an active invalidation: we claimed no marker.
                 // Wait for that record, then re-fetch to check for other blockers.
                 if (entry.count() == 2) {
                     newLoad.clearLoadMarker();
-                    newLoad.awaitMaintenance(new MaintenanceWait.InvalidationRecord(entry.valAt(1)),
+                    newLoad.awaitMaintenance(new MaintenanceWait.InvalidationRecord((byte[]) entry.valAt(1)),
                                               "entry " + key);
                     continue;
                 }
@@ -266,13 +299,12 @@ public class Loader {
                 IFn f = segment.getF();
                 Object result = f instanceof RestFn ? f.applyTo(args) : AFn.applyToHelper(f, args);
                 // User code may have ignored the cancellation interrupt.
-                if (p.isInvalid()) {
+                if (p.isStopped()) {
                     return EntryMeta.absent;
                 }
                 if (retFn != null) {
                     result = transformResult(args, result);
                 }
-                Long writeExpiry = expiryMs(segment, key, result);
                 boolean isNoCache = false;
                 IPersistentSet secIds = null;
                 if (result instanceof EntryMeta) {
@@ -280,9 +312,14 @@ public class Loader {
                     isNoCache = em.isNoCache();
                     secIds = em.getSecIds();
                 }
+                Long writeExpiry = isNoCache ? null : expiryMs(segment, key, result);
+                if (writeExpiry != null && writeExpiry <= 0) {
+                    result = EntryMeta.doNotCache(result);
+                    isNoCache = true;
+                }
                 IPersistentVector keys = completeLoadKeys(key, secIds);
                 // Result/expiry callbacks may also race with cancellation.
-                if (p.isInvalid()) {
+                if (p.isStopped()) {
                     return EntryMeta.absent;
                 }
                 // Cacheable results replace our marker. No-cache results only remove
@@ -308,6 +345,9 @@ public class Loader {
                     // Then abandon it and recompute; the old result is discarded.
                     newLoad.awaitMaintenance(new MaintenanceWait.SecondaryIds(keys),
                                               "secondary index keys " + keys);
+                    if (p.isStopped()) {
+                        return EntryMeta.absent;
+                    }
                     s.abandonLoad(conn, key, newLoad);
                 } else if (completion == LoaderSupport.COMPLETE_LOAD_MARKER_MISMATCH) {
                     // Our claim expired or was replaced. Back off before re-fetching.
@@ -320,17 +360,41 @@ public class Loader {
             }
             return EntryMeta.absent;
         } catch (Throwable t) {
-            // Share the transformed failure unless local cancellation won delivery.
-            failure = t;
-            Throwable delivered = deliverException(p, args, t);
-            if (delivered != null) {
-                failure = delivered;
-                throw delivered;
+            if (p.isStopped()) {
+                return EntryMeta.absent;
+            }
+            Throwable transformed = transformException(args, t);
+            // Only callers that already joined this load should see its failure.
+            if (!loads.remove(key, newLoad)) {
+                // Invalidation removed the load and may not have set its result yet.
+                p.deliver(EntryMeta.absent);
+                return EntryMeta.absent;
+            }
+            if (p.deliverException(transformed)) {
+                failure = transformed;
+                throw transformed;
             }
             return EntryMeta.absent;
         } finally {
-            finishLoad(conn, key, newLoad, loads, p, failure);
+            // Abort can also win the result CAS during delivery. The owner must see
+            // the same failure as its joiners, rather than returning absent and retrying.
+            CancellationException abort = p.abortFailure();
+            finishLoad(conn, key, newLoad, loads, p, abort == null ? failure : abort);
+            if (abort != null) {
+                throw abort;
+            }
         }
+    }
+
+    private static boolean hasInterruptedCause(Throwable t) {
+        Throwable curr = t;
+        for (int depth = 0; curr != null && depth < 64; depth++) {
+            if (curr instanceof InterruptedException) {
+                return true;
+            }
+            curr = curr.getCause();
+        }
+        return false;
     }
 
     /**
@@ -341,54 +405,76 @@ public class Loader {
      * protected, so it cannot remove a replacement value or another loader's marker.
      * The local map entry and result latch are always released, even if Redis cleanup
      * fails. Cleanup failures are suppressed onto the owner failure when available;
-     * otherwise they are reported because the load has already produced a result.
+     * otherwise they are logged. External thread interruption is preserved across cleanup.
      */
     private void finishLoad(Object conn, Object key, Load load,
                             ConcurrentHashMap<Object, Load> loads, RedisPromise promise,
                             Throwable failure) {
+        boolean externalInterrupt = false;
         try {
+            promise.finishOwnerInterrupts();
             if (load.getLoadMarker() != null) {
+                externalInterrupt = Thread.interrupted();
                 s.abandonLoad(conn, key, load);
             }
         } catch (Throwable cleanupFailure) {
+            if (hasInterruptedCause(cleanupFailure)) {
+                externalInterrupt = true;
+            }
             if (failure != null) {
                 if (cleanupFailure != failure) {
                     failure.addSuppressed(cleanupFailure);
                 }
             } else {
-                cleanupFailure.printStackTrace();
+                LOG.log(System.Logger.Level.WARNING, "Failed to abandon Redis load marker", cleanupFailure);
             }
         } finally {
             load.clearLoadMarker();
             loads.remove(key, load);
             promise.releaseResult();
+            if (externalInterrupt) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
-    private Throwable deliverException(RedisPromise promise, ISeq args, Throwable failure) {
-        if (promise.isInvalid()) {
-            return null;
-        }
-        Throwable published;
+    private Throwable transformException(ISeq args, Throwable failure) {
         try {
             Throwable transformed = retExFn == null ? null : (Throwable) retExFn.invoke(args, failure);
-            published = transformed == null ? failure : transformed;
+            return transformed == null ? failure : transformed;
         } catch (Throwable transformFailure) {
             if (transformFailure != failure) {
                 transformFailure.addSuppressed(failure);
             }
-            published = transformFailure;
+            return transformFailure;
         }
-        return promise.deliverException(published) ? published : null;
+    }
+
+    public Object invokeUncached(Segment segment, ISeq args) throws Throwable {
+        try {
+            IFn f = segment.getF();
+            Object result = f instanceof RestFn ? f.applyTo(args) : AFn.applyToHelper(f, args);
+            if (retFn != null) {
+                result = transformResult(args, result);
+            }
+            return result;
+        } catch (Throwable t) {
+            throw transformException(args, t);
+        }
     }
 
     public Object ifCached(Object conn, Segment segment, Object key) {
+        Long fadeMs = fadeMs(segment);
         try {
-            Load localLoad = connMap(conn).get(key);
+            ConcurrentHashMap<Object, Load> loads = maint.get(conn);
+            Load localLoad = loads == null ? null : loads.get(key);
             if (localLoad != null) {
-                return localLoad.getPromise().getNow();
+                Object result = localLoad.getPromise().getNow();
+                if (result == EntryMeta.absent || (result instanceof EntryMeta && ((EntryMeta) result).isNoCache())) {
+                    return EntryMeta.absent;
+                }
+                return markCached(result);
             }
-            Long fadeMs = fadeMs(segment);
             IPersistentVector entry = s.fetchCachedEntry(conn, keysGenerator, key, fadeMs);
             // car/parse-raw decodes Lua true as 1 and false as nil.
             if (entry.valAt(0) != null) {
@@ -400,7 +486,7 @@ public class Loader {
                     return EntryMeta.absent;
                 }
                 if (EntryEnvelope.isEntryEnvelope(raw)) {
-                    return readEntry(entry, raw);
+                    return markCached(readEntry(entry, raw));
                 }
                 // Unknown / corrupt bytes: drop the key so we don't keep
                 // returning absent forever.
@@ -409,12 +495,18 @@ public class Loader {
             }
             return EntryMeta.absent;
         } catch (Exception e) {
+            if (hasInterruptedCause(e)) {
+                Thread.currentThread().interrupt();
+            }
             return EntryMeta.absent;
         }
     }
 
     public void invalidate(Object conn, Object k) {
-        ConcurrentHashMap<Object, Load> m = connMap(conn);
+        ConcurrentHashMap<Object, Load> m = maint.get(conn);
+        if (m == null) {
+            return;
+        }
         Load l = m.remove(k);
         if (l != null) {
             l.getPromise().invalidate();
@@ -423,12 +515,15 @@ public class Loader {
     }
 
     public void invalidateByPred(Object conn, IFn pred) {
-        ConcurrentHashMap<Object, Load> m = connMap(conn);
+        ConcurrentHashMap<Object, Load> m = maint.get(conn);
+        if (m == null || m.isEmpty()) {
+            return;
+        }
         Iterator<Map.Entry<Object, Load>> iter = m.entrySet().iterator();
         List<RedisPromise> promises = new ArrayList<>();
         while(iter.hasNext()) {
             Map.Entry<Object, Load> e = iter.next();
-            if (pred.invoke(e.getKey()) == Boolean.TRUE && m.remove(e.getKey(), e.getValue())) {
+            if (RT.booleanCast(pred.invoke(e.getKey())) && m.remove(e.getKey(), e.getValue())) {
                 RedisPromise p = e.getValue().getPromise();
                 p.invalidate();
                 promises.add(p);

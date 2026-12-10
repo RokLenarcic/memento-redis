@@ -28,17 +28,12 @@
     <dependency>
       <groupId>org.clojars.roklenarcic</groupId>
       <artifactId>memento</artifactId>
-      <version>3.1.103</version>
+      <version>3.1.104</version>
     </dependency>
     <dependency>
       <groupId>com.taoensso</groupId>
       <artifactId>carmine</artifactId>
       <version>3.8.0</version>
-    </dependency>
-    <dependency>
-      <groupId>com.taoensso</groupId>
-      <artifactId>timbre</artifactId>
-      <version>6.8.0</version>
     </dependency>
   </dependencies>
   <build>

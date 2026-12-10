@@ -32,6 +32,23 @@
   [k]
   (keys/entry-key test-keygen "" (Segment. identity identity "" {}) k))
 
+(defn normalize-key
+  "Converts a Carmine-decoded binary payload byte[] into a ByteKey for value
+  comparisons in tests, leaving other values unchanged."
+  [x]
+  (if (bytes? x)
+    (keys/payload->byte-key x)
+    x))
+
+(defn key-set [xs]
+  (into #{} (map normalize-key) xs))
+
+(defn key-vec [xs]
+  (mapv normalize-key xs))
+
+(defn key-map [flat-kvs]
+  (into {} (map (fn [[k v]] [(normalize-key k) (normalize-key v)])) (partition 2 flat-kvs)))
+
 (defn- ->wire-bytes
   "Coerce a test fixture value to the bytes that should land in Redis:
     UUID           → 17-byte [0x03][16B UUID] form
@@ -103,15 +120,6 @@
 (defn wipe []
   (util/nuke-keyspace {} test-keygen)
   (.clear loader/maint))
-
-(defn unwrap-as-map
-  "Helper for tests that previously expected `as-map` to return plain values.
-  `as-map` returns `Map<key, EntryMeta>`; this helper unwraps to
-  `Map<key, value>` so existing equality assertions keep working."
-  [m]
-  (into {} (map (fn [[k v]]
-                  [k (if (instance? EntryMeta v) (.getV ^EntryMeta v) v)]))
-        m))
 
 (defn fixture-wipe [f]
   (wipe)

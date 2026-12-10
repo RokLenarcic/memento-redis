@@ -1,5 +1,7 @@
 (ns memento.redis.cache-test
-  (:require [clojure.test :refer :all]
+  (:require [clojure.edn :as edn]
+            [clojure.string :as str]
+            [clojure.test :refer :all]
             [memento.base :as b]
             [memento.core :refer :all]
             [memento.config :as mc]
@@ -11,7 +13,10 @@
             [memento.redis.test-util :as util]
             [taoensso.carmine :as car])
   (:import (clojure.lang ExceptionInfo)
-           (memento.base Segment)))
+           (java.util.concurrent ConcurrentHashMap)
+           (memento.base Segment)
+           (memento.mount IMountPoint)
+           (memento.redis.poll Load Loader)))
 
 (use-fixtures :each util/fixture-wipe)
 
@@ -72,59 +77,65 @@
     (is (empty? (as-map f)))))
 
 (deftest default-caches-share-one-invalidation-domain-test
-  (let [before (.size sec-index/all-domains)
-        conn (Object.)]
-    (dotimes [i 20]
-      (create (assoc inf mr/conn (constantly conn) mr/name (str i))))
-    (is (= (inc before) (.size sec-index/all-domains)))))
+  (with-redefs [sec-index/all-domains (ConcurrentHashMap.)]
+    (let [conn (Object.)]
+      (dotimes [i 20]
+        (create (assoc inf mr/conn (constantly conn) mr/name (str i))))
+      (is (= 1 (.size sec-index/all-domains))))))
 
 (deftest equivalent-keygens-share-one-invalidation-domain-test
-  (let [before (.size sec-index/all-domains)
-        conn (Object.)]
-    (dotimes [_ 20]
-      (let [keygen (keys/default-keys-generator "EQ" "EQ-S" :stringify)]
-        (sec-index/register-domain! conn keygen)))
-    (is (= (inc before) (.size sec-index/all-domains)))))
+  (with-redefs [sec-index/all-domains (ConcurrentHashMap.)]
+    (let [conn (Object.)]
+      (dotimes [_ 20]
+        (let [keygen (keys/default-keys-generator "EQ" "EQ-S" :stringify)]
+          (sec-index/register-domain! conn keygen)))
+      (is (= 1 (.size sec-index/all-domains))))))
 
 (deftest conf-cache-name-test
   (is (= "" (cache/conf-cache-name {})))
   (is (= ::x (cache/conf-cache-name {mr/name ::x}))))
 
 (deftest conf-keygen-test
-  (is (satisfies? keys/KeysGenerator (cache/conf-keygen {})))
+  (are [conf] (satisfies? keys/KeysGenerator (cache/conf-keygen conf))
+    {}
+    {mr/anon-key :stringify}
+    {mr/anon-key :empty})
   (let [kg (reify keys/KeysGenerator)]
     (is (= kg (cache/conf-keygen {mr/keygen kg}))))
-  (is (thrown-with-msg? ExceptionInfo #"Wrong configuration key" (cache/conf-keygen {mr/keygen 1}))))
+  (are [conf] (thrown-with-msg? ExceptionInfo #"Wrong configuration key" (cache/conf-keygen conf))
+    {mr/keygen 1}
+    {mr/anon-key :unknown}
+    {mr/anon-key nil}))
 
 (deftest conf-key-fn-test
-  (are [conf segment result]
-    (is (= result ((cache/conf-key-fn (cache/conf-keygen {}) conf) segment [10])))
-    {} (Segment. identity identity :id {}) (list "M^" "" :id [10])
-    {mr/name "cache-name"} (Segment. identity identity :id {}) (list "M^" "cache-name" :id [10])
-    {mc/key-fn (comp inc first)} (Segment. identity identity :id {}) (list "M^" "" :id 11)
-    {mc/key-fn inc} (Segment. identity (comp #(* 2 %) first) :id {}) (list "M^" "" :id 21)))
+  (let [kg (cache/conf-keygen {})]
+    (are [conf segment cname args-key]
+      (= (keys/entry-key kg cname segment args-key)
+         ((cache/conf-key-fn kg conf) segment [10]))
+      {} (Segment. identity identity :id {}) "" (seq [10])
+      {mr/name "cache-name"} (Segment. identity identity :id {}) "cache-name" (seq [10])
+      {mc/key-fn (comp inc first)} (Segment. identity identity :id {}) "" 11
+      {mc/key-fn inc} (Segment. identity (comp #(* 2 %) first) :id {}) "" 21)))
 
 (deftest as-map-test
-  (let [memod (memo inc inf)]
-    (doseq [x (range 5)] (memod x))
-    (let [cache (active-cache memod)
-          keygen (-> cache :fns :keygen)
-          cname (:cname cache)]
-      (car/wcar {}
-        (car/set (keys/epoch-key keygen) 1)
-        (car/hset (keys/sec-id-epochs-key keygen) "tag" 1)))
-    (is (= {[(str inc) [0]] 1
-            [(str inc) [1]] 2
-            [(str inc) [2]] 3
-            [(str inc) [3]] 4
-            [(str inc) [4]] 5}
-           (util/unwrap-as-map (b/as-map (active-cache memod)))))
-    (is (= {[0] 1
-            [1] 2
-            [2] 3
-            [3] 4
-            [4] 5}
-           (util/unwrap-as-map (as-map memod))))))
+  (let [memod (memo (fn [x]
+                      (case x
+                        0 :plain
+                        1 (with-sec-id :indexed ::indexed)
+                        2 nil))
+                    {mc/id ::as-map}
+                    inf)
+        cache (active-cache memod)
+        {:keys [keygen key-fn]} (:fns cache)]
+    (doseq [x (range 3)] (memod x))
+    (car/wcar {}
+      (car/set (keys/epoch-key keygen) 1)
+      (car/hset (keys/sec-id-epochs-key keygen) "tag" 1)
+      (car/set (key-fn (.segment memod) [3])
+               (car/raw (Load/loadMarkerBytes (random-uuid)))))
+    (is (= [{[::as-map [0]] :plain, [::as-map [1]] :indexed, [::as-map [2]] nil}
+            {[0] :plain, [1] :indexed, [2] nil}]
+           [(b/as-map cache) (as-map memod)]))))
 
 (deftest cache-clear-preserves-secondary-epoch-metadata-test
   (let [c (create inf)
@@ -173,8 +184,9 @@
                      (swap! access-count inc)
                      (Thread/sleep 100)
                      x))]
-      (every? identity (pvalues (slow-identity 5) (slow-identity 5)))
-      (is (= @access-count 1))))
+      (is (= [[5 5] 1]
+             [(vec (pvalues (slow-identity 5) (slow-identity 5)))
+              @access-count]))))
   (testing "That exceptions are correctly unwrapped."
     (is (thrown? ClassNotFoundException ((factory (fn [] (throw (ClassNotFoundException.)))))))
     (is (thrown? IllegalArgumentException ((factory (fn [] (throw (IllegalArgumentException.))))))))
@@ -199,6 +211,125 @@
           (if-cached [v (metadata-configured 1)] v :miss)
           (as-map #'metadata-configured)
           (tags #'metadata-configured)])))
+
+(deftest custom-string-keygen-scan-ownership-test
+  (let [prefix "MMR-STR-TEST:"
+        sec-prefix "MMRS-STR-TEST:"
+        parse-entry (fn [k]
+                      (when (and (string? k) (str/starts-with? k prefix))
+                        (let [[cname seg-id args] (str/split (subs k (count prefix)) #"\|" 3)]
+                          (when (and cname seg-id args)
+                            [cname seg-id (edn/read-string args)]))))
+        string-keygen
+        (reify keys/KeysGenerator
+          ;; Deliberately broad patterns also match neighboring caches, metadata, or segments.
+          (cache-wildcard-key [_ cname] (str prefix cname "*"))
+          (cache-key? [_ cname k] (when (= cname (first (parse-entry k))) cname))
+          (segment-wildcard-key [_ cname seg] (str prefix cname "|" (.getId ^Segment seg) "*"))
+          (segment-key? [_ cname seg k]
+            (let [[c s] (parse-entry k)]
+              (when (and (= cname c) (= (.getId ^Segment seg) s)) s)))
+          (entry-key [_ cname seg args-key]
+            (str prefix cname "|" (.getId ^Segment seg) "|" (pr-str (vec args-key))))
+          (entry-key? [_ cname k]
+            (let [[c _ a] (parse-entry k)]
+              (and (= cname c) (some? a))))
+          (entry-segment-and-args [_ k]
+            (let [[_ s a] (parse-entry k)] [s a]))
+          (entry-args-key [_ k]
+            (nth (parse-entry k) 2))
+          (epoch-key [_] (str prefix "str:epoch"))
+          (sec-id-epochs-key [_] (str sec-prefix "t"))
+          (active-invalidation-records-key [_] (str sec-prefix "a"))
+          (active-invalidation-key [_ token] (str sec-prefix "a:" token))
+          (sec-index-id-key [_ id] (str sec-prefix "i:" (pr-str id)))
+          (entry-sec-index-key [_ entry-key] (str sec-prefix "r:" entry-key))
+          (sec-indexes-key [_] (str sec-prefix "i"))
+          (base-wildcard-keys [_] [(str prefix "*") (str sec-prefix "*")]))
+        conf {mc/type mr/cache mr/conn {} mr/keygen string-keygen mr/name "str" mc/ttl [60 :s]}]
+    (with-redefs [sec-index/all-domains (ConcurrentHashMap.)]
+      (try
+        (let [c (create conf)
+              fa (bind (fn [x] (with-sec-id (* 10 x) [::str x])) {mc/id "a"} c)
+              fab (bind (fn [x] (* 100 x)) {mc/id "ab"} c)
+              neighbor (memo identity {mc/id "a"} (assoc conf mr/name "str2"))
+              epoch (keys/epoch-key string-keygen)]
+          (is (= [10 200] [(fa 1) (fab 2)]))
+          (is (= {:cache {["a" [1]] 10, ["ab" [2]] 200}
+                  :fa {[1] 10}
+                  :fab {[2] 200}}
+                 {:cache (b/as-map c)
+                  :fa (as-map fa)
+                  :fab (as-map fab)}))
+          (memo-clear! fa)
+          (is (= [{} {[2] 200}] [(as-map fa) (as-map fab)]))
+          (fa 1)
+          (neighbor :kept)
+          (car/wcar {} (car/set epoch 42))
+          (memo-clear-cache! c)
+          (is (= [{} {[:kept] :kept} "42"]
+                 [(b/as-map c) (as-map neighbor) (car/wcar {} (car/get epoch))])))
+        (finally
+          (mr/nuke!! {} string-keygen))))))
+
+(deftest ttl-fn-in-mixed-configuration-test
+  (let [ttl-fn (fn [_ _ v] (when (= v :short) [2 :s]))
+        existing-cache (create inf)
+        combined-memo (memo identity (assoc inf mc/ttl [10 :s] mr/ttl-fn ttl-fn))]
+    (defmemo root-ttl-fn
+      {mc/type mr/cache mr/conn {} mr/keygen util/test-keygen mc/ttl [10 :s] mr/ttl-fn ttl-fn}
+      [x] x)
+    (defmemo existing-cache-ttl-fn
+      {mc/cache existing-cache mc/ttl [10 :s] mr/ttl-fn ttl-fn}
+      [x] x)
+    (defmemo nested-cache-ttl-fn
+      {mc/id ::nested-ttl-fn mc/cache (assoc inf mc/ttl [10 :s] mr/ttl-fn ttl-fn)}
+      [x] x)
+    (are [f]
+      (let [^Loader lookup (:lookup (active-cache f))
+            segment (.segment ^IMountPoint f)]
+        (= [2000 10000] (mapv #(.expiryMs lookup segment nil %) [:short :fallback])))
+      root-ttl-fn
+      combined-memo
+      existing-cache-ttl-fn
+      nested-cache-ttl-fn)))
+
+(deftest fade-cannot-combine-with-ttl-or-ttl-fn-test
+  (let [ttl-fn (constantly [2 :s])
+        plain-cache (create (dissoc inf mc/ttl))
+        fade-cache (create (assoc (dissoc inf mc/ttl) mc/fade [10 :s]))]
+    (testing "cache-level conf rejects fade + ttl and fade + ttl-fn"
+      (are [conf] (thrown-with-msg? ExceptionInfo #"Fade cannot be combined" (create conf))
+        (assoc inf mc/ttl [10 :s] mc/fade [5 :s])
+        (assoc (dissoc inf mc/ttl) mc/fade [10 :s] mr/ttl-fn ttl-fn)))
+    (testing "function-bind conf rejects fade + ttl and fade + ttl-fn across get, ifCached, and memo-add!"
+      (are [bind-conf]
+        (let [f (bind identity bind-conf plain-cache)]
+          (every? #(try (%) false (catch ExceptionInfo e (boolean (re-find #"Fade cannot be combined" (ex-message e)))))
+                  [#(f 1)
+                   #(b/if-cached plain-cache (.segment ^IMountPoint f) (list 1))
+                   #(memo-add! f {[1] 1})]))
+        {mc/ttl [10 :s] mc/fade [5 :s]}
+        {mc/fade [10 :s] mr/ttl-fn ttl-fn}))
+    (testing "function-bind ttl-fn cleanly overrides cache-level fade"
+      (let [f (bind identity {mr/ttl-fn (constantly [5 :s])} fade-cache)
+            ^Loader lookup (:lookup fade-cache)]
+        (is (= [5000 1] [(.expiryMs lookup (.segment ^IMountPoint f) nil 1) (f 1)]))))))
+
+(deftest ttl-fn-skips-do-not-cache-results-test
+  (let [f (memo (fn [n] (if (neg? n) (do-not-cache nil) n))
+                (assoc inf mr/ttl-fn (fn [_ _ n] [(inc n) :m])))]
+    (is (= [nil 1 {[1] 1}] [(f -1) (f 1) (as-map f)]))))
+
+(deftest zero-ttl-results-are-not-cached-test
+  (are [expiry-conf wrap k]
+    (= [1 2 {} b/absent]
+       (let [calls (atom 0)
+             redis (create (merge inf expiry-conf))
+             f (memo (fn [_] (wrap (swap! calls inc))) (tiered {mc/type mc/caffeine} redis))]
+         [(f k) (f k) (as-map f) (b/if-cached redis (.segment ^IMountPoint f) (list k))]))
+    {mc/ttl 0} identity :plain
+    {mr/ttl-fn (constantly [500 :us])} #(with-sec-id % ::zero-ttl) :indexed))
 
 (deftest redis-upstream-preserves-secondary-ids-test
   (let [calls (atom 0)
@@ -256,29 +387,37 @@
       (is (= 13 (mine 1 2 10)))
       (is (= 13 (mine 10 2 1)))
       (is (= 13 (mine 10 2 10)))
-      (is (= {[2 10] 13, [2 1] 13} (util/unwrap-as-map (as-map mine)))))))
-
-(deftest put-all-test
-  (let [f (memo inc inf)]
-    (memo-add! f {[1] 100})
-    (is (= {[1] 100} (util/unwrap-as-map (as-map f))))
-    (is (= 100 (util/get-entry* f [1])))))
+      (is (= {[2 10] 13, [2 1] 13} (as-map mine))))))
 
 (deftest put-all-no-expiry-plain-test
   (let [entries (into {} (map (fn [n] [[n] n]) (range 100)))
         f (memo inc (dissoc inf mc/ttl))]
     (memo-add! f entries)
-    (is (= entries (util/unwrap-as-map (as-map f))))
+    (is (= entries (as-map f)))
     (is (= (vals entries)
            (map #(util/get-entry* f %) (keys entries))))))
 
+(deftest memo-add-skips-zero-ttl-entries-test
+  (let [ttl-fn (fn [_ _ v]
+                 (case v
+                   :expired 0
+                   :timed [60 :s]
+                   nil))
+        f (memo identity (assoc (dissoc inf mc/ttl) mr/ttl-fn ttl-fn))]
+    (memo-add! f {[:existing] :original})
+    (memo-add! f {[:existing] :expired
+                  [:plain] :expired
+                  [:indexed] (with-sec-id :expired ::zero-ttl)
+                  [:timed] :timed
+                  [:unlimited] :unlimited})
+    (is (= {[:existing] :original, [:timed] :timed, [:unlimited] :unlimited}
+           (as-map f)))))
+
 (deftest put-all-test
-  ;; TODO PUTALL with expire
   (let [f (memo inc inf)]
     (memo-add! f {[1] 100})
-    (is (= {[1] 100} (util/unwrap-as-map (as-map f))))
-    (is (= 100 (util/get-entry* f [1])))
-    (is (= 100 (f 1)))
+    (is (= [{[1] 100} 100 100]
+           [(as-map f) (util/get-entry* f [1]) (f 1)]))
     (memo-add! f {[2] (with-sec-id 200 [:my-tag 1])})
     (is (= 200 (f 2)))))
 
@@ -288,25 +427,25 @@
         generate (fn [] (f 1) (f 2) (g 1) (g 2))]
     (testing "individual clear"
       (generate)
-      (is (= {[1] 2 [2] 3} (util/unwrap-as-map (as-map f))))
-      (is (= {[1] 0 [2] 1} (util/unwrap-as-map (as-map g))))
+      (is (= {[1] 2 [2] 3} (as-map f)))
+      (is (= {[1] 0 [2] 1} (as-map g)))
       (memo-clear! f 1)
-      (is (= {[2] 3} (util/unwrap-as-map (as-map f))))
-      (is (= {[1] 0 [2] 1} (util/unwrap-as-map (as-map g)))))
+      (is (= {[2] 3} (as-map f)))
+      (is (= {[1] 0 [2] 1} (as-map g))))
     (testing "function clear"
       (generate)
-      (is (= {[1] 2 [2] 3} (util/unwrap-as-map (as-map f))))
-      (is (= {[1] 0 [2] 1} (util/unwrap-as-map (as-map g))))
+      (is (= {[1] 2 [2] 3} (as-map f)))
+      (is (= {[1] 0 [2] 1} (as-map g)))
       (memo-clear! f)
-      (is (= {} (util/unwrap-as-map (as-map f))))
-      (is (= {[1] 0 [2] 1} (util/unwrap-as-map (as-map g)))))
+      (is (= {} (as-map f)))
+      (is (= {[1] 0 [2] 1} (as-map g))))
     (testing "cache clear"
       (generate)
-      (is (= {[1] 2 [2] 3} (util/unwrap-as-map (as-map f))))
-      (is (= {[1] 0 [2] 1} (util/unwrap-as-map (as-map g))))
+      (is (= {[1] 2 [2] 3} (as-map f)))
+      (is (= {[1] 0 [2] 1} (as-map g)))
       (memo-clear-cache! (active-cache f))
-      (is (= {} (util/unwrap-as-map (as-map f))))
-      (is (= {} (util/unwrap-as-map (as-map g)))))))
+      (is (= {} (as-map f)))
+      (is (= {} (as-map g))))))
 
 (deftest if-cached-test
   (let [f (memo inc inf)
@@ -390,16 +529,108 @@
     (is (= 2 @access-count))))
 
 (deftest hit-miss-check
-  (let [f (memo identity (assoc inf mr/hit-detect? true))]
+  (let [f (memo (fn [x]
+                  (if (= x :indexed)
+                    (with-sec-id {:k :indexed} ::hit-detect)
+                    x))
+                (assoc inf mr/hit-detect? true))]
     (testing "That hits and misses are recorded"
       (are [in m]
         (= m (meta (f in)))
         [1] nil
         [2] nil
+        :indexed nil
         [1] #:memento.redis{:cached? true}
         [2] #:memento.redis{:cached? true}
+        :indexed #:memento.redis{:cached? true}
         1 nil
-        nil nil))))
+        nil nil))
+    (testing "if-cached marks Redis hits when hit-detect? is enabled"
+      (are [in expected-val expected-meta]
+        (let [v (if-cached [cached (f in)] cached :miss)]
+          (= [expected-val expected-meta] [v (meta v)]))
+        [1] [1] #:memento.redis{:cached? true}
+        :indexed {:k :indexed} #:memento.redis{:cached? true}
+        1 1 nil
+        nil nil nil
+        :missing :miss nil))
+    (testing "if-cached marks a locally completed load before cleanup removes it"
+      (let [cache (active-cache f)
+            ^Loader l (:lookup cache)
+            k ((-> cache :fns :key-fn) (.segment ^IMountPoint f) (list :local))
+            loads (.connMap l {})
+            load (Load. util/test-keygen)]
+        (.deliver (.getPromise load) [:local-val])
+        (.releaseResult (.getPromise load))
+        (.put loads k load)
+        (try
+          (let [v (if-cached [cached (f :local)] cached :miss)]
+            (is (= [[:local-val] #:memento.redis{:cached? true}] [v (meta v)])))
+          (finally
+            (.remove loads k load)))))))
+
+(deftest nuke-and-retire-composed-caches-test
+  (let [kg-a (keys/default-keys-generator "NUKE-A" "NUKES-A" :stringify)
+        kg-b (keys/default-keys-generator "NUKE-B" "NUKES-B" :stringify)
+        conf-a (assoc inf mr/keygen kg-a)
+        conf-b (assoc inf mr/keygen kg-b)]
+    (try
+      (testing "nuke!! wipes Redis tiers inside tiered, consulting, daisy, and nested composed caches"
+        (are [make-cache]
+          (let [c (create (make-cache))
+                f (bind (fn [x] (with-sec-id [x] [:nuke x])) {mc/id ::nuke-composed} c)
+                direct (memo identity {mc/id ::nuke-direct} conf-a)]
+            (f :a)
+            (direct :d)
+            (mr/nuke!! f)
+            (= [{} {}]
+               [(as-map direct)
+                (b/as-map (create conf-a))]))
+          #(tiered {mc/type mc/caffeine} conf-a)
+          #(tiered conf-a {mc/type mc/caffeine})
+          #(consulting {mc/type mc/caffeine} conf-a)
+          #(daisy {mc/type mc/caffeine} conf-a))
+
+        (let [nested (create (tiered {mc/type mc/caffeine} (tiered conf-a conf-b)))
+              f (bind (fn [x] [x]) {mc/id ::nuke-nested} nested)
+              direct-a (memo identity {mc/id ::nested-a} conf-a)
+              direct-b (memo identity {mc/id ::nested-b} conf-b)]
+          (f :x)
+          (direct-a :a)
+          (direct-b :b)
+          (mr/nuke!! f)
+          (is (= [{} {}] [(as-map direct-a) (as-map direct-b)]))
+          ;; Also works when passed the composed cache instance directly.
+          (direct-a :a2)
+          (direct-b :b2)
+          (mr/nuke!! nested)
+          (is (= [{} {}] [(as-map direct-a) (as-map direct-b)])))
+
+        (let [local-only (memo identity {mc/type mc/caffeine})]
+          (local-only :k)
+          (is (nil? (mr/nuke!! local-only)))))
+
+      (testing "retire-conn! traverses composed caches"
+        (let [domains (ConcurrentHashMap.)
+              indexes (ConcurrentHashMap.)
+              active (atom {})]
+          (with-redefs [sec-index/all-domains domains
+                        sec-index/all-indexes indexes
+                        sec-index/active-invalidations active]
+            (let [f (memo identity {mc/id ::retire-composed}
+                          (tiered {mc/type mc/caffeine} conf-a))
+                  local-only (memo identity {mc/type mc/caffeine})]
+              (is (= {:before 1
+                      :retire-local false
+                      :retire-composed true
+                      :after 0}
+                     {:before (.size domains)
+                      :retire-local (mr/retire-conn! local-only)
+                      :retire-composed (mr/retire-conn! f)
+                      :after (.size domains)}))))))
+      (finally
+        (mr/nuke!! {} kg-a)
+        (mr/nuke!! {} kg-b)))))
 
 (deftest exception-test
   (let [e (InterruptedException.)
@@ -533,6 +764,33 @@
       (is (= 1 (f 0)))
       (is (= 1 @cnt)))))
 
+(deftest indexed-loads-retry-when-invalidation-history-was-discarded-test
+  (doseq [[label wrap] [["cached" identity] ["do-not-cache" do-not-cache]]]
+    (testing label
+      (util/wipe)
+      (with-redefs [sec-index/sec-id-epoch-limit 2]
+        (let [cache (create inf)
+              calls (atom {})
+              f (bind (fn [load]
+                        (let [attempt (get (swap! calls update load (fnil inc 0)) load)]
+                          (when (= attempt 1)
+                            ;; Acts as an invalidator in another JVM, after this load claimed its marker.
+                            (if (= load :older)
+                              (do
+                                (redis-invalidate! cache :matching)
+                                (redis-invalidate! cache :other-a :other-b))
+                              ;; This time the claim epoch equals the cutoff after pruning.
+                              (redis-invalidate! cache :other-c :other-d)))
+                          (wrap (with-sec-id attempt :matching))))
+                      {}
+                      cache)
+              kg util/test-keygen]
+          (is (= [2 1 {:older 2 :newer 1} nil (if (= label "cached") {[:older] 2, [:newer] 1} {})]
+                 [(f :older) (f :newer) @calls
+                  (car/wcar {} (car/hget (keys/sec-id-epochs-key kg)
+                                         (keys/sec-index-id-key kg :matching)))
+                  (as-map f)])))))))
+
 (deftest redis-sec-id-epoch-allows-manual-add-after-invalidation-test
   (let [f (memo inc inf)
         cache (active-cache f)
@@ -541,7 +799,7 @@
     (redis-invalidate! cache [:test-tag 1])
     (memo-add! f {[1] (with-sec-id 100 [:test-tag 1])})
     (is (= 100 (f 1)))
-    (is (= {[1] 100} (util/unwrap-as-map (as-map f))))))
+    (is (= {[1] 100} (as-map f)))))
 
 (deftest secondary-invalidation-does-not-require-mount-tag-test
   (let [cnt (atom 0)
@@ -783,7 +1041,7 @@
 (deftest as-map-keeps-nil-values-test
   (let [f (memo (constantly nil) inf)]
     (f 0)
-    (is (= {[0] nil} (util/unwrap-as-map (as-map f))))))
+    (is (= {[0] nil} (as-map f)))))
 
 (deftest stale-indexed-hit-reloads-test
   ;; An indexed 0x02 envelope already in Redis whose write epoch is
@@ -852,8 +1110,181 @@
       (f -1)
       (f2 1)
       (f2 -1)
-      (is (= {[-1] -1 [1] 1} (util/unwrap-as-map (as-map f))))
-      (is (= {[-1] -1 [1] 1} (util/unwrap-as-map (as-map f2))))
+      (is (= {[-1] -1 [1] 1} (as-map f)))
+      (is (= {[-1] -1 [1] 1} (as-map f2)))
       (Thread/sleep 1500)
-      (is (= {[-1] -1} (util/unwrap-as-map (as-map f))))
-      (is (= {[1] 1} (util/unwrap-as-map (as-map f2)))))))
+      (is (= {[-1] -1} (as-map f)))
+      (is (= {[1] 1} (as-map f2))))))
+
+(deftest canonical-invocation-if-cached-add-clear-and-hit-detect-test
+  (testing "direct call, apply, public if-cached, memo-clear!, and list/vector memo-add! share keys with default key-fn"
+    (let [calls (atom 0)
+          f (memo (fn [x] (swap! calls inc) [:val x]) {mc/id ::canonical-default} inf)]
+      (is (= {:direct [:val 1]
+              :apply [:val 1]
+              :if-cached [:val 1]
+              :calls-after-hits 1
+              :as-map-1 {[1] [:val 1]}}
+             {:direct (f 1)
+              :apply (apply f (list 1))
+              :if-cached (if-cached [v (f 1)] v :miss)
+              :calls-after-hits @calls
+              :as-map-1 (as-map f)}))
+      (memo-clear! f 1)
+      (is (= {:after-clear :miss
+              :recomputed [:val 1]
+              :calls 2}
+             {:after-clear (if-cached [v (f 1)] v :miss)
+              :recomputed (apply f (list 1))
+              :calls @calls}))
+      (apply memo-clear! f (list 1))
+      (is (= :miss (if-cached [v (f 1)] v :miss)))
+      (memo-add! f {'(2) [:seeded 2]})
+      (is (= {:seeded-direct [:seeded 2]
+              :seeded-if-cached [:seeded 2]
+              :seeded-as-map {[2] [:seeded 2]}
+              :calls-unchanged 2}
+             {:seeded-direct (f 2)
+              :seeded-if-cached (if-cached [v (f 2)] v :miss)
+              :seeded-as-map (as-map f)
+              :calls-unchanged @calls}))))
+
+  (testing "equal nested args and hit-detect? metadata share the same Redis entry"
+    (let [inner-calls (atom 0)
+          outer-calls (atom 0)
+          inner (memo (fn [x] (swap! inner-calls inc) [x (array-map :a 1 :b 2)])
+                      {mc/id ::canonical-inner}
+                      (assoc inf mr/hit-detect? true))
+          outer (memo (fn [v] (swap! outer-calls inc) (count v))
+                      {mc/id ::canonical-outer}
+                      inf)
+          first-res (inner 1)
+          second-res (inner 1)]
+      (is (= {:first-meta nil
+              :second-meta {:memento.redis/cached? true}
+              :outer-from-miss 2
+              :outer-from-hit 2
+              :outer-from-reordered 2
+              :inner-calls 1
+              :outer-calls 1}
+             {:first-meta (meta first-res)
+              :second-meta (meta second-res)
+              :outer-from-miss (outer first-res)
+              :outer-from-hit (outer second-res)
+               :outer-from-reordered (outer (list (int 1) (hash-map :b 2N :a (int 1))))
+               :inner-calls @inner-calls
+               :outer-calls @outer-calls})))))
+
+(deftest canonical-zero-argument-key-test
+  (let [calls (atom 0)
+        f (memo #(swap! calls inc) {mc/id ::canonical-zero-arguments} inf)]
+    (is (= [1 1 1 1 {nil 1} 1]
+           [(f) (apply f '()) (apply f []) (if-cached [v (f)] v :miss) (as-map f) @calls]))
+    (are [args value]
+      (= [value value {nil value} 1]
+         (do
+           (memo-add! f {args value})
+           [(f) (if-cached [v (f)] v :miss) (as-map f) @calls]))
+      [] :vector
+      '() :list
+      nil :nil)))
+
+(deftest nil-conn-bypasses-caching-and-supports-lifecycle-test
+  (let [domains (ConcurrentHashMap.)
+        indexes (ConcurrentHashMap.)
+        active (atom {})]
+    (with-redefs [sec-index/all-domains domains
+                  sec-index/all-indexes indexes
+                  sec-index/active-invalidations active]
+      (testing "nil returned from atom or 0-arg fn bypasses caching without registering"
+        (let [conn-atom (atom nil)
+              calls (atom 0)
+              cache-ret-calls (atom 0)
+              transformed-ex (ex-info "transformed" {})
+              c (create (assoc inf
+                               mr/conn conn-atom
+                               mr/hit-detect? true
+                               mc/ret-fn (fn [_ v] (swap! cache-ret-calls inc) [:wrapped v])
+                               mc/ret-ex-fn (fn [_ _] transformed-ex)))
+              f (bind (fn [x]
+                        (swap! calls inc)
+                        (if (= x :boom)
+                          (throw (ex-info "orig" {}))
+                          [x @calls]))
+                      {mc/id ::nil-conn}
+                      c)
+              f-fn-conn (memo (fn [x] (swap! calls inc) [:fn-conn x @calls])
+                              {mc/id ::nil-fn-conn}
+                              (assoc inf mr/conn (constantly nil)))]
+          (let [r1 (f :a)
+                r2 (f :a)
+                fn-r1 (f-fn-conn :b)
+                fn-r2 (f-fn-conn :b)]
+            (is (= {:r1 [:wrapped [:a 1]]
+                    :r2 [:wrapped [:a 2]]
+                    :r1-meta nil
+                    :r2-meta nil
+                    :fn-conn-1 [:fn-conn :b 3]
+                    :fn-conn-2 [:fn-conn :b 4]
+                    :if-cached :miss
+                    :as-map-fn {}
+                    :as-map-cache {}
+                    :cache-ret-calls 2
+                    :domains 0
+                    :indexes 0
+                    :retire-nil false
+                    :nuke-nil nil}
+                   {:r1 r1
+                    :r2 r2
+                    :r1-meta (meta r1)
+                    :r2-meta (meta r2)
+                    :fn-conn-1 fn-r1
+                    :fn-conn-2 fn-r2
+                    :if-cached (if-cached [v (f :a)] v :miss)
+                    :as-map-fn (as-map f)
+                    :as-map-cache (b/as-map c)
+                    :cache-ret-calls @cache-ret-calls
+                    :domains (.size domains)
+                    :indexes (.size indexes)
+                    :retire-nil (mr/retire-conn! conn-atom)
+                    :nuke-nil (mr/nuke!! f)})))
+          (is (identical? transformed-ex (try (f :boom) (catch Throwable t t))))
+          ;; Mutating cache operations are safe no-ops when conn is nil
+          (memo-add! f {[:a] [:seeded]})
+          (memo-clear! f :a)
+          (memo-clear! f)
+          (memo-clear-cache! c)
+          (is (= {:as-map {} :domains 0}
+                 {:as-map (as-map f) :domains (.size domains)}))))
+
+      (testing "Component/Integrant lifecycle: nil -> pool1 -> stop (nil + retire + close) -> pool2"
+        (let [conn-atom (atom nil)
+              pool-1 (car/connection-pool {})
+              pool-2 (car/connection-pool {})
+              calls (atom 0)
+              f (memo (fn [x] (with-sec-id [x (swap! calls inc)] [:lc x]))
+                      {mc/id ::nil-lifecycle}
+                      (assoc inf mr/conn conn-atom))]
+          (try
+            ;; Before start: uncached, no domain
+            (is (= [[:x 1] [:x 2] 0] [(f :x) (f :x) (.size domains)]))
+            ;; Start with pool-1: cached and invalidatable
+            (reset! conn-atom {:pool pool-1})
+            (is (= [[:x 3] [:x 3] 1] [(f :x) (f :x) (.size domains)]))
+            (memo-clear-sec-id! [:lc :x])
+            (is (= [:x 4] (f :x)))
+            ;; Stop: reset to nil, retire old conn, close pool-1
+            (let [old @conn-atom]
+              (reset! conn-atom nil)
+              (is (true? (mr/retire-conn! old)))
+              (.close pool-1))
+            (memo-clear-sec-id! [:lc :x])
+            (is (= [[:x 5] [:x 6] 0] [(f :x) (f :x) (.size domains)]))
+            ;; Restart with pool-2: automatically re-registers and resumes caching
+            (reset! conn-atom {:pool pool-2})
+            (is (= [[:x 4] [:x 4] 1] [(f :x) (f :x) (.size domains)]))
+            (memo-clear-sec-id! [:lc :x])
+            (is (= [:x 7] (f :x)))
+            (finally
+              (.close pool-1)
+              (.close pool-2))))))))

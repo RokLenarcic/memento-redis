@@ -4,6 +4,7 @@
             [memento.config :as mc]
             [memento.redis.keys :as keys]
             [memento.redis.sec-index :as sec-index]
+            [memento.redis.util :as util]
             [taoensso.carmine :as car])
   (:import (memento.base EntryMeta)
            (memento.redis EntryEnvelope)
@@ -22,15 +23,13 @@
   (ConcurrentHashMap. 4 (float 0.75) 8))
 
 (def load-marker-fade-sec
-  "How long before a load marker fades. This is to prevent JVM exiting or dying from leaving LoadMarkers
-  in Redis indefinitely, causing everyone to block on that key forever. This time is refreshed every
-  second by a daemon thread, however a long GC will cause LoadMarkers to fade when they shouldn't.
-
-  Adjust this setting appropriately via memento.redis.load_marker_fade system property."
-  (parse-long (System/getProperty "memento.redis.load_marker_fade" "5")))
+  "Load marker lifetime in seconds. The daemon refreshes the lease roughly once per second.
+  The memento.redis.load_marker_fade system property defaults to 5 seconds and must be at least 5 seconds."
+  Loader/LOAD_MARKER_FADE_SEC)
 
 (def cached-entries-script (slurp (io/resource "memento/redis/poll/cached-entries.lua")))
 (def refresh-load-markers-script (slurp (io/resource "memento/redis/poll/refresh-load-markers.lua")))
+(def remove-load-markers-script (slurp (io/resource "memento/redis/poll/remove-load-markers.lua")))
 (def marker-refresh-batch-size 1000)
 (def invalidation-statuses-script (slurp (io/resource "memento/redis/poll/invalidation-statuses.lua")))
 
@@ -81,14 +80,27 @@
               (when (every? #(zero? (get statuses %)) watched)
                 (signal! request nil))))
           (catch Throwable failure
-            (doseq [request requests] (signal! request failure))))))))
+            (doseq [request requests] (signal! request failure))
+            (when (util/fatal-error? failure)
+              (throw failure))))))))
+
+(defn- active-conn-loads
+  "Returns [conn loads] pairs with non-empty load maps, pruning empty entries
+   whose Carmine pool is already closed."
+  [^ConcurrentHashMap maint]
+  (let [active (ArrayList.)]
+    (doseq [[conn ^ConcurrentHashMap loads] maint]
+      (if (.isEmpty loads)
+        (when (sec-index/closed-pool? conn)
+          (.remove maint conn loads))
+        (.add active [conn loads])))
+    active))
 
 (defn invalidation-maintenance-step [^ConcurrentHashMap maint]
-  (let [[[conn loads :as first-conn] & more] (seq maint)
-        jobs (mapv (fn [[conn loads]]
-                     (future (maintain-invalidation-waits conn loads))) more)]
-    (when first-conn (maintain-invalidation-waits conn loads))
-    (doseq [job jobs] @job)))
+  (util/run-parallel! (fn [[conn loads]]
+                        (maintain-invalidation-waits conn loads))
+                      (active-conn-loads maint))
+  nil)
 
 (defn cached-entries
   "Polls foreign-load status without returning cached values.
@@ -97,16 +109,9 @@
   [conn k-loads]
   (when (seq k-loads)
     (let [k-loads-vec (vec k-loads)
-          raw-results (car/wcar conn
-                        (car/parse-raw
-                          (car/lua cached-entries-script (mapv first k-loads-vec) [])))]
-      (keep (fn [[i status]]
-              (let [request (nth k-loads-vec (dec (long i)))]
-                (case (long status)
-                  0 nil
-                  1 request
-                  2 request)))
-            raw-results))))
+          ready-indices (car/wcar conn
+                          (car/lua cached-entries-script (mapv first k-loads-vec) []))]
+      (mapv #(nth k-loads-vec (dec (long %))) ready-indices))))
 
 (defn refresh-load-marker-batch [conn keys markers marker-fade]
   (let [argv (ArrayList.)]
@@ -146,9 +151,16 @@
                           (when (instance? MaintenanceWait$ForeignLoad wait)
                             (.add upstream-keys [k load wait])))))]
     (.forEach loads-map extractor)
-    (when refresh-load-markers?
-      (refresh-load-markers conn load-marker-keys load-markers load-marker-fade-sec))
-    (let [signal! (fn [[k ^Load load ^MaintenanceWait wait] failure]
+    (let [refresh-failure
+          (when refresh-load-markers?
+            (try
+              (refresh-load-markers conn load-marker-keys load-markers load-marker-fade-sec)
+              nil
+              (catch Throwable failure
+                (when (util/fatal-error? failure)
+                  (throw failure))
+                failure)))
+          signal! (fn [[k ^Load load ^MaintenanceWait wait] failure]
                     (when (and (identical? load (.get loads-map k))
                                (identical? wait (.getMaintenanceWait load)))
                       (.complete wait failure)))]
@@ -156,30 +168,60 @@
         (doseq [request (cached-entries conn upstream-keys)]
           (signal! request nil))
         (catch Throwable failure
-          (doseq [request upstream-keys] (signal! request failure)))))))
+          (doseq [request upstream-keys] (signal! request failure))
+          (when (util/fatal-error? failure)
+            (throw failure))))
+      (when refresh-failure
+        (throw refresh-failure)))))
 
 (defn maintenance-step
   "Perform maintenance multithreaded, one future per each connection after the first."
   [^ConcurrentHashMap maint refresh-load-markers?]
-  ;; do maintenance of one conn in this thread, the rest in futures
-  (let [[conn+map & more] (seq (.entrySet maint))
-        futures (map #(future (maintain-conn-loads (key %) (val %) refresh-load-markers?)) more)]
-    ;; process first conn in this thread and await others
-    (when conn+map
-      (do (maintain-conn-loads (key conn+map) (val conn+map) refresh-load-markers?)
-          (doseq [f futures] (deref f))))))
+  (util/run-parallel! (fn [[conn loads]]
+                        (maintain-conn-loads conn loads refresh-load-markers?))
+                      (active-conn-loads maint))
+  nil)
+
+(defn remove-load-marker-batch [conn keys markers]
+  (let [argv (ArrayList.)]
+    (doseq [marker markers]
+      (.add argv (car/raw marker)))
+    (car/wcar conn
+      (car/lua remove-load-markers-script keys argv))))
+
+(defn- abort-conn-loads [[conn ^ConcurrentHashMap loads]]
+  (let [ks (ArrayList.)
+        markers (ArrayList.)]
+    (doseq [[k ^Load load] loads]
+      (when-let [marker (.abort load)]
+        (.add ks k)
+        (.add markers marker))
+      (.remove loads k load))
+    (when-not (.isEmpty ks)
+      [conn ks markers])))
 
 (defn remove-load-markers
-  "Remove all load markers owned by us from Redis. Useful when JVM is shutting down
-  and we want any foreign JVMs on same cache to stop waiting for values that ain't happening."
-  [^ConcurrentHashMap maint-map]
-  (.forEach maint-map
-            (reify BiConsumer
-              (accept [this conn m]
-                (car/wcar conn
-                  (apply car/del
-                         (reduce-kv (fn [l k ^Load v] (if (.getLoadMarker v) (conj l k) l)) '() m))))))
-  (.clear maint-map))
+  "Cancel tracked local loads and remove their Redis markers if the tokens still match.
+  Attempt every Redis connection before reporting ordinary Redis failures."
+  ([]
+   (remove-load-markers maint))
+  ([maint-map]
+   ;; Cancel all observed loads before Redis I/O so they cannot retry after marker
+   ;; deletion and a slow connection does not delay cancellation on other connections.
+   (let [pending (into [] (keep abort-conn-loads) maint-map)
+         failures (ArrayList.)]
+     (doseq [[conn ^List ks ^List markers] pending]
+       (try
+         (doseq [offset (range 0 (count ks) marker-refresh-batch-size)]
+           (let [end (min (count ks) (+ offset marker-refresh-batch-size))]
+             (remove-load-marker-batch conn
+                                       (.subList ks offset end)
+                                       (.subList markers offset end))))
+         (catch Throwable failure
+           (.add failures failure)
+           (when (util/fatal-error? failure)
+             (util/throw-failures! failures)))))
+     (util/throw-failures! failures))))
 
 ;;;; END maintenance utilities
 
@@ -214,11 +256,16 @@
                 :load-marker (car/raw (Load/loadMarkerBytes load-marker))
                 :load-ms load-ms}))))
 
+(def ^:private clear-old-indexes-script (slurp (io/resource "memento/redis/poll/clear-old-indexes.lua")))
 (def abandon-load-script (slurp (io/resource "memento/redis/poll/abandon-load.lua")))
-(def abandon-load-w-sec-script (slurp (io/resource "memento/redis/poll/abandon-load-w-sec.lua")))
-(def finish-load-script (slurp (io/resource "memento/redis/poll/finish-load.lua")))
-(def put-value-script (slurp (io/resource "memento/redis/poll/put-value.lua")))
-(def put-value-w-sec-script (slurp (io/resource "memento/redis/poll/put-value-w-sec.lua")))
+(def abandon-load-w-sec-script
+  (str sec-index/sec-index-common-script "\n" (slurp (io/resource "memento/redis/poll/abandon-load-w-sec.lua"))))
+(def finish-load-script
+  (str clear-old-indexes-script "\n" (slurp (io/resource "memento/redis/poll/finish-load.lua"))))
+(def put-value-script
+  (str clear-old-indexes-script "\n" (slurp (io/resource "memento/redis/poll/put-value.lua"))))
+(def put-value-w-sec-script
+  (str sec-index/sec-index-common-script "\n" (slurp (io/resource "memento/redis/poll/put-value-w-sec.lua"))))
 (def bulk-set (slurp (io/resource "memento/redis/poll/bulk-set.lua")))
 
 (defn complete-load
@@ -231,9 +278,10 @@
                {:k (first key-list)
                 :indexes-key (second key-list)
                 :entry-indexes-key (nth key-list 2)}
-               values))
+               (dissoc values :validation-epoch)))
     (let [ret (car/wcar conn (car/lua sec-index/finish-load-script key-list values))]
-      (.put sec-index/all-indexes [conn (second key-list)] true)
+      (when (= 1 ret)
+        (sec-index/register-index! conn (second key-list)))
       ret)))
 
 (defn put-value [conn kg k value expire]
@@ -248,13 +296,13 @@
       (let [key-list (sec-index/keys-param-for-sec-idx kg k sec-ids)
             ret (car/wcar conn (car/lua put-value-w-sec-script key-list values))]
         (when (= 1 ret)
-          (.put sec-index/all-indexes [conn (second key-list)] true)))
+          (sec-index/register-index! conn (second key-list))))
       (car/wcar conn
         (car/lua put-value-script
                  {:k k
                   :entry-indexes-key (keys/entry-sec-index-key kg k)
                   :indexes-key (keys/sec-indexes-key kg)}
-                 (assoc values :entryfield "__memento_entry__"))))))
+                 values)))))
 
 (def support
   (reify LoaderSupport
@@ -285,8 +333,7 @@
       (let [values {:load-marker (car/raw (.loadMarkerBytes ^Load load))
                     :v (car/raw (EntryEnvelope/writeEnvelope value))
                     :ttl-ms (or expire -1)
-                    :validation-epoch (or (.getValidationEpoch ^Load load) -1)
-                    :entryfield "__memento_entry__"}]
+                    :validation-epoch (or (.getValidationEpoch ^Load load) -1)}]
         (complete-load conn key-list values)))
     (putValue [this conn kg k value expire]
       (put-value conn kg k value expire))
@@ -297,7 +344,6 @@
                         (mapcat #(vector % (keys/entry-sec-index-key kg %)))
                         keys)
                   (conj (mapv #(car/raw (EntryEnvelope/writeEnvelope %)) values)
-                        "__memento_entry__"
                         (or expire -1)))))
     (abandonLoad [this conn key load]
       (long

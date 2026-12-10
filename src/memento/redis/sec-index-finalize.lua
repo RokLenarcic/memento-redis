@@ -5,7 +5,6 @@ local invalidation = KEYS[4]
 local indexes = KEYS[5]
 local epoch = redis.call('incr', epoch_key)
 local entry_field = '__memento_entry__'
-local batch_size = 500
 
 local function call_in_batches(command, key, values)
   for i = 1, #values, batch_size do
@@ -13,31 +12,38 @@ local function call_in_batches(command, key, values)
   end
 end
 
-local function delete_in_batches(values)
+local function unlink_in_batches(values)
   for i = 1, #values, batch_size do
-    redis.call('del', unpack(values, i, math.min(i + batch_size - 1, #values)))
+    redis.call('unlink', unpack(values, i, math.min(i + batch_size - 1, #values)))
   end
 end
 
 local invalidated_indexes = {}
 local invalidated_index_keys = {}
+record_sec_id_epochs(sec_id_epochs_key, epoch, 6, tonumber(_:sec-id-epoch-limit))
 for i = 6, #KEYS do
   local sec_id = KEYS[i]
-  invalidated_indexes[sec_id] = true
-  invalidated_index_keys[#invalidated_index_keys + 1] = sec_id
-  redis.call('hset', sec_id_epochs_key, sec_id, epoch)
+  if not invalidated_indexes[sec_id] then
+    invalidated_indexes[sec_id] = true
+    invalidated_index_keys[#invalidated_index_keys + 1] = sec_id
+  end
 end
 
 if _:invalidate == "1" then
-  local candidates = {}
-  local candidate_keys = {}
-  for i = 1, #invalidated_index_keys do
-    local entry_indexes = redis.call('smembers', invalidated_index_keys[i])
-    for j = 1, #entry_indexes do
-      local reverse = entry_indexes[j]
-      if not candidates[reverse] then
-        candidates[reverse] = true
-        candidate_keys[#candidate_keys + 1] = reverse
+  local candidate_keys
+  if #invalidated_index_keys == 1 then
+    candidate_keys = redis.call('smembers', invalidated_index_keys[1])
+  else
+    local candidates = {}
+    candidate_keys = {}
+    for i = 1, #invalidated_index_keys do
+      local entry_indexes = redis.call('smembers', invalidated_index_keys[i])
+      for j = 1, #entry_indexes do
+        local reverse = entry_indexes[j]
+        if not candidates[reverse] then
+          candidates[reverse] = true
+          candidate_keys[#candidate_keys + 1] = reverse
+        end
       end
     end
   end
@@ -56,6 +62,9 @@ if _:invalidate == "1" then
       elseif invalidated_indexes[field] then
         current = true
       end
+      if entry and current then
+        break
+      end
     end
 
     if current then
@@ -63,21 +72,23 @@ if _:invalidate == "1" then
         keys_to_delete[#keys_to_delete + 1] = entry
       end
       keys_to_delete[#keys_to_delete + 1] = reverse
-      for j = 1, #reverse_fields, 2 do
-        local entry_index = reverse_fields[j]
-        if entry_index ~= entry_field and not invalidated_indexes[entry_index] then
-          local members = removals[entry_index]
-          if not members then
-            members = {}
-            removals[entry_index] = members
+      if not (#reverse_fields == 4 and entry) then
+        for j = 1, #reverse_fields, 2 do
+          local entry_index = reverse_fields[j]
+          if entry_index ~= entry_field and not invalidated_indexes[entry_index] then
+            local members = removals[entry_index]
+            if not members then
+              members = {}
+              removals[entry_index] = members
+            end
+            members[#members + 1] = reverse
           end
-          members[#members + 1] = reverse
         end
       end
     end
   end
 
-  delete_in_batches(keys_to_delete)
+  unlink_in_batches(keys_to_delete)
 
   local empty_indexes = {}
   for entry_index, members in pairs(removals) do
@@ -90,16 +101,13 @@ if _:invalidate == "1" then
     call_in_batches('srem', indexes, empty_indexes)
   end
 
-  delete_in_batches(invalidated_index_keys)
+  unlink_in_batches(invalidated_index_keys)
   call_in_batches('srem', indexes, invalidated_index_keys)
 end
 
-for i = 1, #invalidated_index_keys do
-  redis.call('hdel', invalidation, invalidated_index_keys[i])
-end
+call_in_batches('hdel', invalidation, invalidated_index_keys)
 
 if redis.call('hlen', invalidation) == 0 then
-  redis.call('del', invalidation)
   redis.call('srem', active_invalidations, invalidation)
 end
 return epoch

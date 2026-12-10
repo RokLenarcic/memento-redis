@@ -1,30 +1,37 @@
 (ns memento.redis.keys-test
   (:require [clojure.string :as str]
             [clojure.test :refer :all]
+            [memento.config :as mc]
+            [memento.core :as m]
+            [memento.redis :as mr]
             [memento.redis.keys :as keys]
             [memento.redis.test-util :as util]
-            [taoensso.carmine :as car]))
+            [taoensso.carmine :as car]
+            [taoensso.carmine.protocol :as p])
+  (:import (memento.base Segment)
+           (memento.redis.keys ByteKey)))
 
 (use-fixtures :each util/fixture-wipe)
 
-(defn create-v [prefix m]
-  (car/wcar {}
-    (apply car/mset (reduce-kv #(conj %1 (apply list prefix %2) %3) [] m))))
-
-(deftest wildcard-test
-  (testing "Wildcarding vectors works"
-    (create-v util/prefix {[1 2 3] 4 ["AA[[AA" "Y"] 11 [nil 1] 1 [nil] 11 ["AAA" "BBB"] 4})
-    (is (= [[util/prefix 1 2 3]] (car/wcar {} (car/keys (keys/wildcard (list util/prefix 1 2))))))
-    (is (= [[util/prefix 1 2 3]] (car/wcar {} (car/keys (keys/wildcard (list util/prefix 1 2 3))))))
-    (is (= [[util/prefix 1 2 3]] (car/wcar {} (car/keys (keys/wildcard (list util/prefix 1))))))
-    (is (= [] (car/wcar {} (car/keys (keys/wildcard (list util/prefix 2))))))
-    (is (= [] (car/wcar {} (car/keys (keys/wildcard (list util/prefix "1 2"))))))
-    (is (= #{[util/prefix nil 1]
-             [util/prefix nil]} (set (car/wcar {} (car/keys (keys/wildcard (list util/prefix nil)))))))
-    (is (= [[util/prefix nil 1]] (car/wcar {} (car/keys (keys/wildcard (list util/prefix nil 1))))))
-    (is (= [] (car/wcar {} (car/keys (keys/wildcard (list util/prefix "A*"))))))
-    (is (= [] (car/wcar {} (car/keys (keys/wildcard (list util/prefix "AA"))))))
-    (is (= [[util/prefix "AA[[AA" "Y"]] (car/wcar {} (car/keys (keys/wildcard (list util/prefix "AA[[AA"))))))))
+(deftest byte-key-equality-and-roundtrip-test
+  (let [kg util/test-keygen
+        seg (Segment. identity identity "my.ns/fn" {})
+        k1 (keys/entry-key kg "c" seg [1 2])
+        k2 (keys/entry-key kg "c" seg [1 2])
+        k3 (keys/entry-key kg "c" seg [1 3])]
+    (is (= {:is-byte-key? true
+            :equal? true
+            :same-hash? true
+            :distinct? true
+            :payload-roundtrip? true
+            :wire-starts-with-bs-bin? true}
+           {:is-byte-key? (instance? ByteKey k1)
+            :equal? (= k1 k2)
+            :same-hash? (= (.hashCode k1) (.hashCode k2))
+            :distinct? (not= k1 k3)
+            :payload-roundtrip? (= k1 (keys/payload->byte-key
+                                        (java.util.Arrays/copyOfRange ^bytes (p/byte-str k1) 2 (alength ^bytes (p/byte-str k1)))))
+            :wire-starts-with-bs-bin? (= [0 60 1] (vec (take 3 (p/byte-str k1))))}))))
 
 (deftest keyscan-test
   (testing "Scanning function works"
@@ -32,74 +39,152 @@
       (zipmap (range 1500) (range 1500))
       (car/wcar {}
         (let [ks (into [] (keys/by-pattern "TEST:*"))]
-          (is (= 2 (count ks)))
-          (is (= 1000 (count (first ks))))
-          (is (= 500 (count (second ks))))
-          (is (every? #(str/starts-with? % "TEST:") (first ks)))
-          (is (every? #(str/starts-with? % "TEST:") (second ks))))))))
+          (is (= [2 1000 500 true true]
+                 [(count ks)
+                  (count (first ks))
+                  (count (second ks))
+                  (every? #(str/starts-with? % "TEST:") (first ks))
+                  (every? #(str/starts-with? % "TEST:") (second ks))])))))))
 
-(deftest epoch-key-test
+(deftest epoch-and-metadata-isolation-test
   (let [kg util/test-keygen
         cache-name ""
-        segment (memento.base.Segment. identity identity "e" {})
+        segment (Segment. identity identity "e" {})
         entry-key (keys/entry-key kg cache-name segment [1])
         epoch-key (keys/epoch-key kg)
         sec-id-epochs-key (keys/sec-id-epochs-key kg)
-         active-invalidation-records-key (keys/active-invalidation-records-key kg)
+        active-invalidation-records-key (keys/active-invalidation-records-key kg)
         active-invalidation-key (keys/active-invalidation-key kg "token")
-        entry-sec-index-key (keys/entry-sec-index-key kg entry-key)]
-    (is (= ["MMRS-TEST" "e" nil] epoch-key))
-    (is (= ["MMRS-TEST" "t" nil] sec-id-epochs-key))
-     (is (= ["MMRS-TEST" "a" nil] active-invalidation-records-key))
-    (is (= ["MMRS-TEST" "a" "token"] active-invalidation-key))
-    (is (not (keys/entry-key? kg cache-name active-invalidation-key)))
-    (is (not (keys/entry-key? kg cache-name entry-sec-index-key)))
-    (is (= [util/prefix cache-name "e" [1]] entry-key))
-    (is (not= epoch-key entry-key))
-    (is (keys/entry-key? kg cache-name entry-key))
-    (is (not (keys/entry-key? kg cache-name epoch-key)))
-    (is (not (keys/entry-key? kg cache-name sec-id-epochs-key)))
-     (is (not (keys/entry-key? kg cache-name active-invalidation-records-key)))
+        entry-sec-index-key (keys/entry-sec-index-key kg entry-key)
+        meta-keys [epoch-key sec-id-epochs-key active-invalidation-records-key
+                   active-invalidation-key entry-sec-index-key]]
+    (is (= {:all-distinct? true
+            :entry-key? true
+            :meta-entry-keys (mapv #(keys/entry-key? kg cache-name %) meta-keys)
+            :extracted-seg-and-args ["e" [1]]
+            :extracted-args [1]}
+           {:all-distinct? (= (inc (count meta-keys)) (count (set (conj meta-keys entry-key))))
+            :entry-key? (keys/entry-key? kg cache-name entry-key)
+            :meta-entry-keys (mapv #(keys/entry-key? kg cache-name %) meta-keys)
+            :extracted-seg-and-args (keys/entry-segment-and-args kg entry-key)
+            :extracted-args (keys/entry-args-key kg entry-key)}))
     (car/wcar {}
       (car/set epoch-key 1)
       (car/set sec-id-epochs-key 1)
+      (car/set active-invalidation-key 1)
+      (car/set entry-sec-index-key 1)
       (car/set entry-key 1))
     (is (= #{entry-key}
-           (set (car/wcar {} (car/keys (keys/cache-wildcard-key kg cache-name))))))))
+           (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg cache-name))))))))
 
 (deftest active-invalidation-keys-do-not-collide-with-sec-index-test
   (let [kg util/test-keygen]
-     (is (not= (keys/active-invalidation-records-key kg)
-              (keys/sec-index-id-key kg "a")))
-    (is (not= (keys/active-invalidation-key kg "token")
-              (keys/sec-index-id-key kg ["a" "token"])))
-    (is (not= (keys/sec-indexes-key kg)
-              (keys/sec-index-id-key kg nil)))
-    (is (not= (keys/entry-sec-index-key kg [:entry])
-              (keys/sec-index-id-key kg [:entry])))))
+    (are [a b] (not= a b)
+      (keys/active-invalidation-records-key kg) (keys/sec-index-id-key kg "a")
+      (keys/active-invalidation-key kg "token") (keys/sec-index-id-key kg ["a" "token"])
+      (keys/sec-indexes-key kg) (keys/sec-index-id-key kg nil)
+      (keys/entry-sec-index-key kg [:entry]) (keys/sec-index-id-key kg [:entry]))))
 
-(deftest wildcard-exact-length-test
-  (testing "wildcard-exact-length matches only one-deeper descendants"
-    (create-v util/prefix {[1 2] 7
-                           [1 2 3] 4
-                           [1 2 3 4] 9
-                           ["A" "B"] 1})
-    (is (= [[util/prefix 1 2 3]]
-           (car/wcar {} (car/keys (keys/wildcard-exact-length (list util/prefix 1 2))))))
-    (is (= [[util/prefix 1 2]]
-           (car/wcar {} (car/keys (keys/wildcard-exact-length (list util/prefix 1)))))))
-  (testing "throws when target count byte is a glob metachar"
-    (are [target-count] (thrown? clojure.lang.ExceptionInfo
-                                 (keys/wildcard-exact-length
-                                   (apply list (repeat (dec target-count) :x))))
-      42 63 91 92)))
+(deftest prefix-and-glob-metachar-isolation-test
+  (let [kg util/test-keygen
+        seg-a (Segment. identity identity "a" {})
+        seg-ab (Segment. identity identity "ab" {})
+        seg-nil (Segment. identity identity nil {})
+        seg-empty (Segment. identity identity "" {})
+        seg-glob (Segment. identity identity "A*?\\[\\]B" {})
+        seg-vec (Segment. identity identity [:adder 3] {})
+        seg-kw (Segment. identity identity ::my-seg {})
+        ;; Lengths 42, 63, 91, 92 exercise varint length bytes that equal * ? [ \
+        seg-42 (Segment. identity identity (apply str (repeat 42 "x")) {})
+        seg-63 (Segment. identity identity (apply str (repeat 63 "y")) {})
+        seg-91 (Segment. identity identity (apply str (repeat 91 "z")) {})
+        seg-92 (Segment. identity identity (apply str (repeat 92 "w")) {})
+        entries [["c" seg-a [1]]
+                 ["c" seg-ab [1]]
+                 ["cb" seg-a [1]]
+                 ["c*?[\\]" seg-glob [1]]
+                 ["c" seg-nil [1]]
+                 ["c" seg-empty [1]]
+                 ["c" seg-vec [4]]
+                 ["c" seg-kw [5]]
+                 ["c" seg-42 [42]]
+                 ["c" seg-63 [63]]
+                 ["c" seg-91 [91]]
+                 ["c" seg-92 [92]]
+                 [::kw-cache seg-vec [9]]]]
+    (car/wcar {}
+      (doseq [[cname seg args] entries]
+        (car/set (keys/entry-key kg cname seg args) 1)))
+    (testing "each segment wildcard matches only its exact (cache-name, segment-id) entry"
+      (doseq [[cname seg args] entries
+              :let [k (keys/entry-key kg cname seg args)
+                    matched (car/wcar {} (car/keys (keys/segment-wildcard-key kg cname seg)))]]
+        (is (= {:matched #{k}
+                :seg-pred true
+                :seg-and-args [(.getId ^Segment seg) args]
+                :args args}
+               {:matched (util/key-set matched)
+                :seg-pred (every? #(keys/segment-key? kg cname seg %) matched)
+                :seg-and-args (keys/entry-segment-and-args kg (first matched))
+                :args (keys/entry-args-key kg (first matched))}))))
+    (testing "cache wildcard isolates cache names 'c' vs 'cb' vs 'c*?[\\]' vs ::kw-cache"
+      (is (= (into #{} (for [[cname seg args] entries :when (= cname "c")]
+                         (keys/entry-key kg cname seg args)))
+             (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg "c"))))))
+      (is (= #{(keys/entry-key kg "cb" seg-a [1])}
+             (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg "cb"))))))
+      (is (= #{(keys/entry-key kg "c*?[\\]" seg-glob [1])}
+             (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg "c*?[\\]")))))
+          "glob metacharacters in cache-name are escaped")
+      (is (= #{(keys/entry-key kg ::kw-cache seg-vec [9])}
+             (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg ::kw-cache)))))))))
+
+(deftest compressed-large-args-still-match-wildcards-test
+  ;; Arguments exceeding Nippy's 8KB LZ4 threshold compress only the args tail;
+  ;; cache/segment/base wildcards, as-map, memo-clear!, and nuke!! still find them.
+  (let [big-arg (apply str (repeat 12000 "a"))
+        f (m/memo (fn [s] (count s))
+                  {mc/id ::big-args}
+                  {mc/type mr/cache mr/conn {} mr/keygen util/test-keygen mc/ttl [60 :s]})]
+    (is (= 12000 (f big-arg)))
+    (is (= {[big-arg] 12000} (m/as-map f)))
+    (is (= {[::big-args [big-arg]] 12000} (memento.base/as-map (m/active-cache f))))
+    (m/memo-clear! f)
+    (is (= {} (m/as-map f)))))
+
+(deftest npy-prefix-and-shared-space-sec-prefix-test
+  ;; Format version byte 0x01 prevents Carmine's issue-83 "NPY" heuristic from
+  ;; misinterpreting payloads, and distinct kind bytes keep space/sec keys disjoint
+  ;; even when both prefixes are identical.
+  (let [kg (keys/default-keys-generator "NPY" "NPY" :stringify)
+        seg (Segment. identity identity "e" {})
+        entry-k (keys/entry-key kg "" seg [1])
+        epoch-k (keys/epoch-key kg)]
+    (try
+      (car/wcar {}
+        (car/set entry-k 1)
+        (car/set epoch-k 1))
+      (is (= {:cache-matched #{entry-k}
+              :seg-matched #{entry-k}
+              :base-count 1
+              :base-matched #{entry-k epoch-k}
+              :entry-is-entry? true
+              :epoch-is-entry? false}
+             {:cache-matched (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg ""))))
+              :seg-matched (util/key-set (car/wcar {} (car/keys (keys/segment-wildcard-key kg "" seg))))
+              :base-count (count (keys/base-wildcard-keys kg))
+              :base-matched (util/key-set (car/wcar {} (car/keys (first (keys/base-wildcard-keys kg)))))
+              :entry-is-entry? (keys/entry-key? kg "" entry-k)
+              :epoch-is-entry? (keys/entry-key? kg "" epoch-k)}))
+      (finally
+        (mr/nuke!! {} kg)))))
 
 (deftest segment-wildcard-no-epoch-collision-test
   (testing "segment-wildcard-key with segment id \"e\" does not match epoch-key"
     (let [kg util/test-keygen
           cname "C"
-          seg-e (memento.base.Segment. identity identity "e" {})
-          seg-t (memento.base.Segment. identity identity "t" {})
+          seg-e (Segment. identity identity "e" {})
+          seg-t (Segment. identity identity "t" {})
           epoch-k (keys/epoch-key kg)
           sec-id-epochs-k (keys/sec-id-epochs-key kg)
           entry-k-e (keys/entry-key kg cname seg-e [1])
@@ -109,11 +194,83 @@
         (car/set sec-id-epochs-k 1)
         (car/set entry-k-e 1)
         (car/set entry-k-t 1))
-      (is (= [entry-k-e]
-             (car/wcar {} (car/keys (keys/segment-wildcard-key kg cname seg-e)))))
-      (is (= [entry-k-t]
-             (car/wcar {} (car/keys (keys/segment-wildcard-key kg cname seg-t)))))
-      (is (not (keys/segment-key? kg cname seg-e epoch-k)))
-      (is (not (keys/segment-key? kg cname seg-t sec-id-epochs-k)))
-      (is (keys/segment-key? kg cname seg-e entry-k-e))
-      (is (keys/segment-key? kg cname seg-t entry-k-t)))))
+      (is (= {:e-matched [entry-k-e]
+              :t-matched [entry-k-t]
+              :predicates [false false true true]}
+             {:e-matched (util/key-vec (car/wcar {} (car/keys (keys/segment-wildcard-key kg cname seg-e))))
+              :t-matched (util/key-vec (car/wcar {} (car/keys (keys/segment-wildcard-key kg cname seg-t))))
+              :predicates [(keys/segment-key? kg cname seg-e epoch-k)
+                           (keys/segment-key? kg cname seg-t sec-id-epochs-k)
+                           (keys/segment-key? kg cname seg-e entry-k-e)
+                           (keys/segment-key? kg cname seg-t entry-k-t)]})))))
+
+(deftest canonical-key-equality-test
+  (let [kg util/test-keygen
+        seg1 (Segment. identity identity (with-meta [:adder (int 3) (array-map :a 1 :b 2)] {:m 1}) {})
+        seg2 (Segment. identity identity (list :adder (long 3) (array-map :b 2 :a 1)) {})
+        cname1 (array-map :tenant (int 1) :env :prod)
+        cname2 (hash-map :env :prod :tenant 1N)
+        k1 (keys/entry-key kg cname1 seg1 (seq [(array-map :a 1 :b 2) (sorted-set :y :x) 1.0M]))
+        k2 (keys/entry-key kg cname2 seg2 (list (hash-map :b 2 :a 1) #{:x :y} 1M))]
+    (testing "entry-key, wildcards, predicates, and as-map follow Clojure equality"
+      (car/wcar {} (car/set k1 1))
+      (is (= {:keys-equal? true
+              :same-hash? true
+              :cache-match #{k1}
+              :seg-match #{k1}
+              :cache-pred true
+              :seg-pred true
+              :seg-and-args [[:adder 3 {:a 1 :b 2}] [{:a 1 :b 2} #{:x :y} 1M]]
+              :args [{:a 1 :b 2} #{:x :y} 1M]}
+             {:keys-equal? (= k1 k2)
+              :same-hash? (= (.hashCode k1) (.hashCode k2))
+              :cache-match (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg cname2))))
+              :seg-match (util/key-set (car/wcar {} (car/keys (keys/segment-wildcard-key kg cname2 seg2))))
+              :cache-pred (keys/cache-key? kg cname2 k1)
+              :seg-pred (keys/segment-key? kg cname2 seg2 k1)
+              :seg-and-args (keys/entry-segment-and-args kg k1)
+              :args (keys/entry-args-key kg k1)})))
+    (testing "sec-index-id-key follows Clojure equality across nested structures"
+      (are [a b] (= (keys/sec-index-id-key kg a) (keys/sec-index-id-key kg b))
+        (array-map :a 1 :b 2) (array-map :b 2 :a 1)
+        (int 1) (long 1)
+        1.0M 1.00M
+        #{:a :b} (sorted-set :b :a)
+        [1 2] '(1 2)
+        (with-meta [:user {:id (int 1) :roles #{:a :b}}] {:m 1})
+        (list :user (array-map :roles (sorted-set :b :a) :id 1N))))))
+
+(deftest hoisted-key-predicates-test
+  (let [kg util/test-keygen
+        seg-a (Segment. identity identity "a" {})
+        seg-b (Segment. identity identity "b" {})
+        k-a (keys/entry-key kg "c1" seg-a [1])
+        k-b (keys/entry-key kg "c1" seg-b [1])
+        k-other-cache (keys/entry-key kg "c2" seg-a [1])
+        epoch-k (keys/epoch-key kg)
+        payload-of (fn [bk]
+                     (let [^bytes wire (p/byte-str bk)]
+                       (java.util.Arrays/copyOfRange wire 2 (alength wire))))
+        candidates [k-a k-b k-other-cache epoch-k (payload-of k-a) (payload-of k-b) "unrelated"]
+        cache-pred (keys/cache-key-pred kg "c1")
+        seg-pred (keys/segment-key-pred kg "c1" seg-a)
+        entry-pred (keys/entry-key-pred kg "c1")]
+    (testing "default KeysGenerator hoisted predicates match per-key methods on ByteKey and byte[] payloads"
+      (is (= {:cache (mapv #(keys/cache-key? kg "c1" %) candidates)
+              :segment (mapv #(keys/segment-key? kg "c1" seg-a %) candidates)
+              :entry (mapv #(keys/entry-key? kg "c1" %) candidates)}
+             {:cache (mapv cache-pred candidates)
+              :segment (mapv seg-pred candidates)
+              :entry (mapv entry-pred candidates)})))
+    (testing "custom KeysGenerator falls back to protocol predicates"
+      (let [custom-kg (reify keys/KeysGenerator
+                        (cache-key? [_ cname k] (when (str/starts-with? k (str cname ":")) cname))
+                        (segment-key? [_ cname seg k]
+                          (when (str/starts-with? k (str cname ":" (.getId ^Segment seg) ":")) :hit))
+                        (entry-key? [_ cname k] (str/starts-with? k (str cname ":"))))]
+        (is (= {:cache ["c1" nil]
+                :segment [:hit nil]
+                :entry [true false]}
+               {:cache (mapv (keys/cache-key-pred custom-kg "c1") ["c1:a:1" "c2:a:1"])
+                :segment (mapv (keys/segment-key-pred custom-kg "c1" seg-a) ["c1:a:1" "c1:b:1"])
+                :entry (mapv (keys/entry-key-pred custom-kg "c1") ["c1:a:1" "c2:a:1"])}))))))

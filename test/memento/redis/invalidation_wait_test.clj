@@ -116,7 +116,7 @@
           (is (= :ready (deref (:worker entry) 3000 ::timeout))))
          (doseq [{:keys [worker]} [record-wait-2 overlap]]
             (is (not (realized? worker)) "overlap remains active"))
-        (is (= #{record-2} (set (car/wcar {} (car/smembers active-key)))))
+        (is (= #{record-2} (util/key-set (car/wcar {} (car/smembers active-key)))))
 
         ;; Expire at a past timestamp, rather than racing a short wall-clock lease.
         (is (= 1 (car/wcar {} (car/pexpireat record-2 1))))
@@ -337,3 +337,105 @@
                         (try
                            (.await wait :completed)
                           (catch Throwable result result))))))))
+
+(deftest invalidation-statuses-adaptive-and-batching-test
+  (let [kg util/test-keygen
+        active-key (keys/active-invalidation-records-key kg)
+        id-key #(keys/sec-index-id-key kg %)
+        rec-key #(keys/active-invalidation-key kg %)]
+    (testing "record batching: all-active, all-cleared, and mixed binary split"
+      (let [records (mapv #(rec-key (str "r-" %)) (range 10))
+            raw-records (mapv protocol/byte-str records)]
+        ;; All cleared
+        (is (= (vec (repeat 10 0))
+               (loader/invalidation-statuses {} active-key raw-records [])))
+        ;; All active
+        (car/wcar {}
+          (doseq [r records]
+            (car/hset r (id-key :x) 1)))
+        (is (= (vec (repeat 10 1))
+               (loader/invalidation-statuses {} active-key raw-records [])))
+        ;; Mixed (even active, odd deleted)
+        (car/wcar {}
+          (doseq [i (range 1 10 2)]
+            (car/del (nth records i))))
+        (is (= [1 0 1 0 1 0 1 0 1 0]
+               (loader/invalidation-statuses {} active-key raw-records [])))))
+    (testing "adaptive HKEYS vs HEXISTS/batched HMGET, listpack threshold, duplicates, and expired pruning"
+      (util/wipe)
+      (let [big-rec (rec-key "big")
+            listpack-rec (rec-key "listpack")
+            small-rec (rec-key "small")
+            expired-rec (rec-key "expired")
+            big-ids (mapv #(id-key [:big %]) (range 550))
+            listpack-ids (mapv #(id-key [:lp %]) (range 200))
+            small-id (id-key :small)]
+        ;; Empty active records fast path
+        (is (= [0 0] (loader/invalidation-statuses {} active-key [] [(first big-ids) small-id])))
+        (car/wcar {}
+          (car/sadd active-key big-rec listpack-rec small-rec expired-rec)
+          (doseq [chunk (partition-all 500 big-ids)]
+            (apply car/hset big-rec (interleave chunk (repeat 1))))
+          (apply car/hset listpack-rec (interleave listpack-ids (repeat 1)))
+          (car/hset small-rec small-id 1))
+        ;; Single watched ID miss prunes expired record via remaining_count == 1 path
+        (is (= {:flags [0]
+                :active-records #{big-rec listpack-rec small-rec}}
+               {:flags (loader/invalidation-statuses {} active-key [] [(id-key :missing)])
+                :active-records (util/key-set (car/wcar {} (car/smembers active-key)))}))
+        (car/wcar {} (car/sadd active-key expired-rec))
+        ;; Single watched ID hit, duplicate watched IDs, and 2-ID HMGET
+        (are [watched expected] (= expected (loader/invalidation-statuses {} active-key [] watched))
+          [(peek big-ids)] [1]
+          [(first big-ids) (id-key :missing)] [1 0]
+          [(first big-ids) small-id (first big-ids) (id-key :missing)] [1 1 1 0])
+        ;; 25 watched IDs (>16 listpack probe limit): HKEYS on listpack-rec (200) and small-rec (1),
+        ;; HMGET on big-rec (550), plus duplicate watched ID and expired-rec pruning
+        (let [watched (into [(id-key :missing) small-id (peek listpack-ids) (peek big-ids) small-id]
+                            (map #(id-key [:miss %]) (range 20)))
+              flags (loader/invalidation-statuses {} active-key [] watched)]
+          (is (= {:prefix [0 1 1 1 1]
+                  :rest-all-zero? true
+                  :active-records #{big-rec listpack-rec small-rec}}
+                 {:prefix (subvec flags 0 5)
+                  :rest-all-zero? (every? zero? (subvec flags 5))
+                  :active-records (util/key-set (car/wcar {} (car/smembers active-key)))})))
+        ;; 600 watched IDs vs 550-ID + 200-ID + 1-ID records -> HKEYS path for all
+        (let [watched (into [(id-key :missing) small-id] (map #(id-key [:big %]) (range 598)))
+              flags (loader/invalidation-statuses {} active-key [] watched)]
+          (is (= {:missing 0
+                  :small 1
+                  :first-big 1
+                  :last-big 1
+                  :past-big 0}
+                 {:missing (nth flags 0)
+                  :small (nth flags 1)
+                  :first-big (nth flags 2)
+                  :last-big (nth flags 551)
+                  :past-big (nth flags 552)})))))))
+
+(deftest invalidation-statuses-preserves-order-across-record-and-id-batches-test
+  (let [kg util/test-keygen
+        active-key (keys/active-invalidation-records-key kg)
+        positions (range 505)
+        records (mapv #(keys/active-invalidation-key kg (str "record-" %)) positions)
+        ids (mapv #(keys/sec-index-id-key kg [:watched %]) positions)
+        present-records (take-nth 2 records)
+        missing-id-positions #{1 499 500 503}
+        active-ids (keep-indexed #(when-not (missing-id-positions %1) %2) ids)
+        ;; Force a second HMGET. More than 500 matches guarantee some in the
+        ;; second batch regardless of how Lua orders the distinct watched IDs.
+        record-fields (into (vec active-ids)
+                            (map #(keys/sec-index-id-key kg [:unwatched %]))
+                            (range 300))
+        watched (conj ids (first ids) (peek ids))]
+    (car/wcar {}
+      (doseq [record present-records]
+        (car/hset record (first ids) 1))
+      (car/sadd active-key (peek records))
+      (doseq [batch (partition-all 500 record-fields)]
+        (apply car/hset (peek records) (interleave batch (repeat 1)))))
+    (is (= (into (mapv #(if (even? %) 1 0) positions)
+                 (map #(if (missing-id-positions %) 0 1))
+                 (concat positions [0 504]))
+           (loader/invalidation-statuses {} active-key (mapv protocol/byte-str records) watched)))))

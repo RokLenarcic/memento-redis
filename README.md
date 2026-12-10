@@ -4,62 +4,13 @@ Memento cache backed by Redis. The underlying library is Carmine (refer to their
 
 Offers **guarantees that a cache entry is calculated only once even if using multiple JVMs**.
 
-Memento Redis requires a writable Redis primary. Some read paths perform lazy cleanup of expired
-coordination records, so read-only replicas are not supported as cache connections.
+Memento Redis requires a writable standalone or sentinel-managed Redis primary. Some read paths
+perform lazy cleanup of expired coordination records, so read-only replicas are not supported as
+cache connections. Redis Cluster is not supported because multi-key Lua scripts access dynamic keys
+outside `KEYS[]` and cross hash slots.
 
-## Upgrade Note: 3.0.x Rebuilds Secondary Indexes
-
-Memento Redis 3.0 changes secondary-index metadata from cache-name-scoped keys to one index per
-Redis connection and key generator, and adds per-entry reverse-index records. Before upgrading,
-clear existing Memento Redis entries with
-`memento.redis/nuke!!`; otherwise entries indexed by 2.x metadata cannot be invalidated through the
-new global secondary index. The affected data is limited to entries written with 2.x tag/secondary
-metadata: ordinary non-indexed entries remain readable, but old indexed entries can remain readable
-after a 3.0 secondary-ID invalidation because they have no 3.0 reverse-index record. They are
-eventually replaced or removed through normal cache writes, explicit clears, or expiry. Do not run
-2.x and 3.0 writers against the same keyspace concurrently.
-
-## ⚠ Upgrade Note: 2.0.x Changes the Redis Wire Format
-
-`memento-redis 2.0.x` changes the Redis wire format used for cache entries,
-load markers, and tag-invalidation metadata. Entries written by
-`memento-redis 1.x` (or earlier) are not compatible with the new format.
-
-You do not have to wipe Redis before upgrading. On first access to a key that
-still holds a 1.x value, 2.0.x will treat it as stale, drop it, and recompute
-the value into the new format. Old entries self-heal lazily as they are read.
-
-If you want to clear all old entries up front instead of letting them
-self-heal on access, use the built-in nuke helper from an application
-process configured with the same Redis connection and key generator that
-the cache uses:
-
-```clojure
-(require '[memento.redis :as mr])
-
-;; Pass any memoized function that uses the Redis cache you want to clear.
-(mr/nuke!! #'your.memoized/function)
-```
-
-If you use multiple Redis databases, multiple Carmine connections, or custom
-`:memento.redis/keygen` values, run this once per Redis cache / key schema.
-
-Do not run `memento-redis 1.x` and `2.0.x` writers against the same Redis
-keyspace concurrently: 2.0.x will treat 1.x data as invalid and drop it.
-
-Memento version compatibility
-
-| Memento | Memento Redis |
-|---------|---------------|
-| 3.1.103 | 3.0.40        |
-| 3.0.x   | 3.0.x         |
-| 2.1.x   | 2.0.x         |
-| 2.0.x   | 1.0.x         |
-| 1.4.x   | 0.5.x         |
-| 1.3.x   | 0.4.x         |
-| 1.2.x   | 0.3.x         |
-| 1.1.x   | 0.2.x         |
-| 1.0.x   | 0.1.x         |
+For Redis compatibility, data migrations, and upgrade procedures, see the
+[Upgrade Guide](doc/upgrade.md).
 
 Memento 3 uses arbitrary secondary IDs instead of tag pairs:
 
@@ -138,34 +89,47 @@ cache-level `mc/ret-fn` receives the unwrapped value; annotations from the origi
 results are combined. Put `mc/ret-fn` inside the `mc/cache` map in `defmemo` metadata to configure it
 at the cache level.
 
+When composing a local in-JVM tier with Redis (for example `(tiered caffeine redis)`), secondary-ID
+invalidation clears Redis (visible to all JVMs) and the calling JVM's local Caffeine tier, not remote
+JVMs' local Caffeine tiers.
+
 ## Connection configuration
 
 You must provide a Carmine connection in your cache configuration via `mr/conn` (`:memento.redis/conn`).
 
 There are multiple forms that this cache parameter can take:
 - a map
-- an IDeref (atom, var, delay, volatile, ) that will return Carmine connection map
-- a fn of 0 args that will return a Carmine connection map
+- an IDeref (atom, var, delay, volatile) that will return a Carmine connection map or `nil`
+- a fn of 0 args that will return a Carmine connection map or `nil`
 
-The latter two will be queried for connection map each time connection is used.
+The latter two will be queried for the connection map each time the connection is used. If an `IDeref` or 0-arg fn returns `nil`, caching is bypassed (the underlying function is called directly and no Redis operations happen), which is useful for deferred initialization (e.g. Component/Integrant) or tests without Redis.
+
+Replacing a closed Carmine connection pool for the same Redis database (`host`/`port`/`db`) updates secondary-ID invalidation and background cleanup automatically. When permanently shutting down a Redis connection (for example, in Component/Integrant stop or test teardown before/after closing a pool), call `(mr/retire-conn! conn)` so Memento stops contacting it during invalidation and cleanup.
 
 ## Time based eviction
 
-Use normal Memento TTL and Fade settings. Do not define both settings on same cache, because
-Redis EXPIRE mechanism cannot support both modes at once.
+Use normal Memento TTL and Fade settings. Do not combine `mc/fade` with `mc/ttl` or `mr/ttl-fn`
+(on either cache or function bind configuration), because Redis EXPIRE cannot support both modes
+on the same key at once.
+
+If the effective expiry is zero milliseconds, Redis skips caching the result. Durations shorter than
+1 ms round down to zero. When `memo-add!` skips an entry, it leaves any existing value in place.
 
 ## Size based eviction
 
-Redis itself does not support size based eviction except when defined over whole databases. They suggest that you create a redis
-instance for each such scenario.
+Redis applies `maxmemory` across the entire instance. If you configure a limit, use
+`maxmemory-policy noeviction` with Memento Redis. `allkeys-*` policies can evict indexes or epochs
+while leaving cached values behind. `volatile-*` policies can evict an active invalidation record
+because it has a lease TTL, ending the lockout while the application's write is still in progress.
 
-[**Using Redis as an LRU cache**](https://redis.io/topics/lru-cache)
+Use entry TTL or fade to manage cache lifetime; both still work with `noeviction`. Leave room for
+index and coordination metadata, since Redis can reject writes when it reaches `maxmemory`.
 
 ## Per entry TTL eviction
 
 If you specify `:memento.redis/ttl-fn` function it will get called for each entry. If the function returns nil,
-then the ttl or fade setting value will be used for expiry instead. Note that you cannot specify
-fade setting on per entry basis.
+then the `mc/ttl` setting value will be used for expiry instead. Note that you cannot specify
+fade setting on per entry basis, and `mc/fade` cannot be combined with `:memento.redis/ttl-fn`.
 
 ```clojure
 ;; 10 minute expire-after-write for odd values and 1 minute for even
@@ -176,9 +140,11 @@ fade setting on per entry basis.
 
 You can specify the above 3 expiry settings either in the cache config or in function bind config map.
 
-If they are specifies on function bind config, then expiry for entries from that function use that config.
+Function-level expiry settings take precedence over the cache-level expiry configuration.
 
-If you specify combined config these settings go to cache config.
+A combined `memo` configuration map or root `defmemo` metadata applies `mr/ttl-fn` to the
+function. To configure a cache-wide callback, put `mr/ttl-fn` in a separate cache configuration
+map or in a nested `mc/cache` map alongside root `defmemo` settings.
 
 ```clojure
 ;; entries from this function will be cached 1 minute 
@@ -282,8 +248,9 @@ or some combination of the above.
 You can write an entirely custom strategy for naming Redis keys for your cache entries. You need to implement
 `memento.redis.keys/KeysGenerator` protocol and provide such object to your cache via setting `:memento.redis/keygen`.
 
-Memento Redis 3 adds `active-invalidation-records-key`, `active-invalidation-key`, and
-`entry-sec-index-key` to this protocol for distributed invalidation lockout and reverse-index cleanup.
+Memento Redis 3 adds `active-invalidation-records-key`, `active-invalidation-key`,
+`entry-sec-index-key`, `entry-segment-and-args`, and `entry-args-key` to this protocol for
+distributed invalidation lockout, reverse-index cleanup, and custom key extraction in `as-map`.
 Secondary indexes and active records are shared across cache names for one connection and key
 generator; cache names isolate entry keys and cache-level clearing only. Custom generators must
 provide collision-free implementations, and metadata keys must not satisfy `entry-key?`.
@@ -293,7 +260,12 @@ of the default KeysGenerator.
 
 ## Compression
 
-Carmine already does LZ4 compression automatically for keys and values over 8KB.
+Carmine/Nippy applies LZ4 compression automatically for values over 8KB, and the default
+`KeysGenerator` applies LZ4 compression to canonical entry-argument and secondary-ID tails over 8KB.
+Because the default `KeysGenerator` encodes `prefix`, `cache-name`, and `segment-id` separately as
+an uncompressed self-delimiting canonical prefix before the `args-key` tail, wildcard operations
+(`as-map`, `memo-clear!`, `memo-clear-cache!`, `nuke!!`) still match entries with compressed
+arguments.
 
 ## Compressing your keys further with hashing
 
@@ -319,14 +291,20 @@ just want to purge everything.
 (mr/nuke!! my-function)
 ```
 
-Call it on a memoized function, and it will delete all Memento Redis keys on the connection
-that memoized function is using (and the key generator). If you are using multiple
-connections and/or key generators, you need multiple call with the correct functions.
+Call it on a memoized function (or a cache instance), and it will delete all Memento Redis keys on
+the connection that memoized function is using (and the key generator). Composed caches (`tiered`,
+`consulting`, `daisy`) are traversed and every Redis tier found is wiped. If you are using multiple
+connections and/or key generators across separate functions, call it once per distinct connection
+and key generator.
 
 ## Futures and thread-pools
 
 This library uses `future` and you might need to call `shutdown-agents` to
-make JVM shutdown promptly.
+make JVM shutdown promptly. On graceful shutdown you can also call
+`(memento.redis/remove-load-markers!)` to release any Redis load markers owned by
+this JVM immediately instead of waiting for them to expire. Call it after the
+application stops accepting work: it cancels in-flight cache loads, and pending
+callers receive a `java.util.concurrent.CancellationException`.
 
 ## Customizing Daemon thread intervals
 
@@ -335,10 +313,12 @@ foreign loads or invalidation, refreshes owned leases, and maintains secondary i
 owners finalize local result promises.
 
 1. Every 40ms Redis is checked for any foreign loads that this instance is waiting on. This can be adjusted by
-system property `memento.redis.daemon_interval`.
+   system property `memento.redis.daemon_interval`. The interval must not exceed one third of either
+   the load-marker lease or the active invalidation lease.
 
-2. Every 1000ms Memento refreshes load locks for loads ongoing, if the lock is not maintained 
-for 5 seconds (or as specified by system property `memento.redis.load_marker_fade` in seconds), then lock is dropped
+2. Memento aims to refresh ongoing load markers every 1,000 ms, on a daemon tick. A marker expires
+   without a refresh after 5 seconds by default. The `memento.redis.load_marker_fade` system property
+   sets this lease in seconds and must be at least 5.
 
 3. Every 4000ms Memento will perform cleanup of secondary indexes, removing entries from indexes that point to
 keys that no longer exist. This interval can be adjusted by system property `memento.redis.sec_index_interval`.

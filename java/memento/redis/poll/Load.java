@@ -2,6 +2,7 @@ package memento.redis.poll;
 
 import java.nio.ByteBuffer;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import memento.redis.EntryEnvelope;
 
 public class Load {
@@ -45,12 +46,16 @@ public class Load {
     private final Object keysGenerator;
 
     public Load() {
-        this(null);
+        this(null, newLoadMarker());
     }
 
     public Load(Object keysGenerator) {
+        this(keysGenerator, newLoadMarker());
+    }
+
+    Load(Object keysGenerator, UUID loadMarker) {
         this.promise = new RedisPromise();
-        this.loadMarker = newLoadMarker();
+        this.loadMarker = loadMarker;
         this.keysGenerator = keysGenerator;
     }
 
@@ -90,14 +95,33 @@ public class Load {
     public void awaitMaintenance(MaintenanceWait wait, Object context) throws Throwable {
         maintenanceWait = wait;
         try {
-            // Invalidation may have removed this load before its owner registered.
-            // Once ownership is registered, later invalidations interrupt the wait.
-            if (!promise.isInvalid()) {
+            // Cancellation may have happened before this wait was registered.
+            if (!promise.isStopped()) {
                 wait.await(context);
             }
         } finally {
             maintenanceWait = null;
         }
+    }
+
+    /** Fail pending callers and return the claim token for equality-checked deletion. */
+    public byte[] abort() {
+        UUID marker = loadMarker;
+        CancellationException failure = new CancellationException("Redis cache load cancelled during shutdown");
+        if (promise.abort(failure)) {
+            // An in-flight retry may have prepared a new claim just before cancellation.
+            // Keep the earlier token if the owner already cleared it during cleanup.
+            UUID latest = loadMarker;
+            if (latest != null) {
+                marker = latest;
+            }
+            MaintenanceWait wait = maintenanceWait;
+            if (wait != null) {
+                wait.complete(failure);
+            }
+            promise.interruptOwner(false);
+        }
+        return marker == null ? null : loadMarkerBytes(marker);
     }
 
     public void ourLoad() {

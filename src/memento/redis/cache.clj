@@ -17,68 +17,78 @@
   ICache
   (conf [this] conf)
   (cached [this segment args]
-    (let [{:keys [conn key-fn]} fns
-          k (key-fn segment args)
-          c (conn)]
-      (loop []
-        (let [ret (.get lookup c segment args k)]
-          (if (identical? EntryMeta/absent ret) (recur) ret)))))
+    (let [{:keys [conn key-fn]} fns]
+      (if-let [c (conn)]
+        (let [k (key-fn segment args)]
+          (loop []
+            (let [ret (.get lookup c segment args k)]
+              (if (identical? EntryMeta/absent ret) (recur) ret))))
+        (.invokeUncached lookup segment args))))
   (ifCached [this segment args]
     (let [{:keys [conn key-fn]} fns]
-      (.ifCached lookup (conn) segment (key-fn segment args))))
+      (if-let [c (conn)]
+        (.ifCached lookup c segment (key-fn segment args))
+        EntryMeta/absent)))
   (invalidate [this segment]
-    (let [{:keys [conn keygen]} fns
-          c (conn)]
-      (.invalidateByPred lookup c #(keys/segment-key? keygen cname segment %))
-      (util/del-keys-by-pattern c (keys/segment-wildcard-key keygen cname segment))
+    (let [{:keys [conn keygen]} fns]
+      (when-let [c (conn)]
+        (let [key-pred (keys/segment-key-pred keygen cname segment)]
+          (.invalidateByPred lookup c key-pred)
+          (util/del-keys-by-pattern c (keys/segment-wildcard-key keygen cname segment) key-pred)))
       this))
   (invalidate [this segment args]
-    (let [{:keys [conn key-fn]} fns
-          c (conn)
-          k (key-fn segment args)]
-      ;; Order matters: signal the in-JVM promise FIRST, then delete from Redis.
-      ;;
-      ;; Redis has no local map CAS that can interlock invalidation with publication.
-      ;; Removing the local Load and invalidating its promise first ensures same-JVM
-      ;; joiners wake with absent rather than observing the discarded result.
-      ;;
-      ;; The subsequent Redis DEL removes either the old value or this JVM's load marker.
-      ;; An interrupt-aware loader abandons immediately; one that continues cannot publish
-      ;; because finish-load.lua atomically requires its marker to still be present.
-      ;;
-      ;; The narrow window where a fresh caller enters between (A) and (B) and reads the
-      ;; pre-invalidation Redis value is intrinsic to non-atomic read+invalidate flows
-      ;; and self-healing on the next access after (B).
-      (.invalidate lookup c k)
-      (car/wcar c (car/del k))
+    (let [{:keys [conn key-fn]} fns]
+      (when-let [c (conn)]
+        (let [k (key-fn segment args)]
+          ;; Order matters: signal the in-JVM promise FIRST, then delete from Redis.
+          ;;
+          ;; Redis has no local map CAS that can interlock invalidation with publication.
+          ;; Removing the local Load and invalidating its promise first ensures same-JVM
+          ;; joiners wake with absent rather than observing the discarded result.
+          ;;
+          ;; The subsequent Redis DEL removes either the old value or this JVM's load marker.
+          ;; An interrupt-aware loader abandons immediately; one that continues cannot publish
+          ;; because finish-load.lua atomically requires its marker to still be present.
+          ;;
+          ;; The narrow window where a fresh caller enters between (A) and (B) and reads the
+          ;; pre-invalidation Redis value is intrinsic to non-atomic read+invalidate flows
+          ;; and self-healing on the next access after (B).
+          (.invalidate lookup c k)
+          (car/wcar c (car/del k))))
       this))
   (invalidateAll [this]
-    (let [{:keys [conn keygen]} fns
-          c (conn)]
-      (.invalidateByPred lookup c #(keys/cache-key? keygen cname %))
-      (util/del-keys-by-pattern c (keys/cache-wildcard-key keygen cname))
+    (let [{:keys [conn keygen]} fns]
+      (when-let [c (conn)]
+        (let [key-pred (keys/cache-key-pred keygen cname)]
+          (.invalidateByPred lookup c key-pred)
+          (util/del-keys-by-pattern c (keys/cache-wildcard-key keygen cname) key-pred)))
       this))
   (addEntries [this segment args-to-vals]
     (when (seq args-to-vals)
       (let [{:keys [key-fn conn]} fns]
-        (.putEntries lookup (conn) segment args-to-vals key-fn)))
+        (when-let [c (conn)]
+          (.putEntries lookup c segment args-to-vals key-fn))))
     this)
   (asMap [this]
     (let [{:keys [conn keygen]} fns]
-      (util/kv-by-pattern-raw
-        (conn)
-        (keys/cache-wildcard-key keygen cname)
-        #(keys/entry-key? keygen cname %)
-        nnext
-        #(EntryEnvelope/readEnvelopeIfEntry %))))
+      (if-let [c (conn)]
+        (util/kv-by-pattern-raw
+          c
+          (keys/cache-wildcard-key keygen cname)
+          (keys/entry-key-pred keygen cname)
+          #(keys/entry-segment-and-args keygen %)
+          #(EntryEnvelope/readEnvelopeIfEntry %))
+        {})))
   (asMap [this segment]
     (let [{:keys [conn keygen]} fns]
-      (util/kv-by-pattern-raw
-        (conn)
-        (keys/segment-wildcard-key keygen cname segment)
-        (constantly true)
-        last
-        #(EntryEnvelope/readEnvelopeIfEntry %)))))
+      (if-let [c (conn)]
+        (util/kv-by-pattern-raw
+          c
+          (keys/segment-wildcard-key keygen cname segment)
+          (keys/segment-key-pred keygen cname segment)
+          #(keys/entry-args-key keygen %)
+          #(EntryEnvelope/readEnvelopeIfEntry %))
+        {}))))
 
 (defn conf-cache-name [conf]
   (:memento.redis/name conf ""))
@@ -105,7 +115,12 @@
       (throw (ex-info "Wrong configuration key: Keygen value is not one of the supported types"
                       {:key :memento.redis/keygen
                        :val kg})))
-    (get default-keygens (:memento.redis/anon-key conf :stringify))))
+    (let [anon-key (:memento.redis/anon-key conf :stringify)]
+      (or (get default-keygens anon-key)
+          (throw (ex-info "Wrong configuration key: unknown anon-key strategy"
+                          {:key :memento.redis/anon-key
+                           :val anon-key
+                           :supported (set (keys default-keygens))}))))))
 
 (defn conf-key-fn [kg conf]
   (let [cache-name (conf-cache-name conf)]
@@ -115,19 +130,29 @@
       (fn [^Segment segment args]
         (keys/entry-key kg cache-name segment ((.getKeyFn segment) (seq args)))))))
 
-(defn registering-conn [conn keygen]
-  (let [unset (Object.)
-        last-conn (volatile! unset)]
-    (fn []
-      (let [current (conn)]
-        (when-not (identical? current @last-conn)
-          (sec-index/register-domain! current keygen)
-          (vreset! last-conn current))
-        current))))
+(defn registering-conn
+  ([conn keygen]
+   (registering-conn conn keygen nil))
+  ([conn keygen conn-source]
+   (let [unset (Object.)
+         last-conn (volatile! unset)
+         last-epoch (volatile! -1)]
+     (fn []
+       (let [current (conn)]
+         (when (some? current)
+           (let [epoch (.get sec-index/retirement-epoch)]
+             (when (or (not (identical? current @last-conn))
+                       (not= epoch @last-epoch))
+               (if (some? conn-source)
+                 (sec-index/register-domain! current keygen conn-source)
+                 (sec-index/register-domain! current keygen))
+               (vreset! last-conn current)
+               (vreset! last-epoch epoch))))
+         current)))))
 
 (defn functions [conf]
   (let [kg (conf-keygen conf)]
-    {:conn (registering-conn (conf-conn conf) kg)
+    {:conn (registering-conn (conf-conn conf) kg (:memento.redis/conn conf))
      :key-fn (conf-key-fn kg conf)
      :ret-fn (mc/ret-fn conf)
      :keygen kg}))
@@ -140,10 +165,10 @@
 
 (defn assert-not-both-fade-ttl
   [conf]
-  (when (every? conf [mc/ttl mc/fade])
-    (throw (ex-info "Wrong configuration key combination: having both Fade and TTL setting is not allowed."
-                    {:key [mc/ttl mc/fade]
-                     :val (select-keys conf [mc/ttl mc/fade])}))))
+  (when (and (mc/fade conf) (or (mc/ttl conf) (:memento.redis/ttl-fn conf)))
+    (throw (ex-info "Wrong configuration key combination: Fade cannot be combined with TTL or ttl-fn."
+                    {:key (vec (filter conf [mc/fade mc/ttl :memento.redis/ttl-fn]))
+                     :val (select-keys conf [mc/fade mc/ttl :memento.redis/ttl-fn])}))))
 
 (defmethod b/new-cache :memento.redis/cache [conf]
   (assert-no-size conf)

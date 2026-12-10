@@ -1,15 +1,20 @@
 (ns memento.redis.foreign-wait-test
   (:require [clojure.test :refer :all]
             [memento.base :as b]
+            [memento.config :as mc]
+            [memento.core :as c]
+            [memento.redis :as mr]
             [memento.redis.keys :as keys]
             [memento.redis.loader :as loader]
+            [memento.redis.sec-index :as sec-index]
             [memento.redis.test-util :as util]
             [taoensso.carmine :as car]
             [taoensso.carmine.protocol :as protocol])
   (:import (java.lang Thread$State)
-           (java.util.concurrent ConcurrentHashMap)
+           (java.util.concurrent CancellationException CompletableFuture ConcurrentHashMap)
            (memento.base Segment)
-            (memento.redis.poll Load Loader MaintenanceWait MaintenanceWait$ForeignLoad MaintenanceWait$InvalidationRecord)))
+           (memento.mount IMountPoint)
+           (memento.redis.poll Load Loader MaintenanceWait MaintenanceWait$ForeignLoad MaintenanceWait$InvalidationRecord MaintenanceWait$SecondaryIds)))
 
 (use-fixtures :each util/fixture-wipe)
 
@@ -42,7 +47,57 @@
 (defn- wait-kind! [^ConcurrentHashMap loads k wait-class]
   (eventually! #(when-let [load (.get loads k)]
                  (when-let [wait (.getMaintenanceWait ^Load load)]
-                    (when (instance? wait-class wait) load)))))
+                     (when (instance? wait-class wait) load)))))
+
+(deftest shutdown-cancels-owners-and-joiners-test
+  (doseq [mode [:foreign :computing :invalidation]]
+    (testing (name mode)
+      (let [workers (atom [])
+            computes (atom 0)
+            started (promise)
+            finish-compute (CompletableFuture.)
+            foreign-marker (when (= :foreign mode) (Load/newLoadMarker))
+            wait-class (case mode
+                         :foreign MaintenanceWait$ForeignLoad
+                         :invalidation MaintenanceWait$SecondaryIds
+                         nil)
+            f (c/memo (fn []
+                        (swap! computes inc)
+                        (deliver started true)
+                        (.join finish-compute)
+                        (c/with-sec-id :discarded :shutdown))
+                      {mc/type mr/cache mr/conn {} mr/keygen util/test-keygen})
+            cache (c/active-cache f)
+            k ((-> cache :fns :key-fn) (.segment ^IMountPoint f) nil)
+            loads (.connMap ^Loader (:lookup cache) {})]
+        (when foreign-marker
+          (car/wcar {} (car/set k (car/raw (Load/loadMarkerBytes foreign-marker)))))
+        (when (= :invalidation mode)
+          (sec-index/start-domain-invalidation! [{} util/test-keygen] [:shutdown] "shutdown-test")
+          (.complete finish-compute true))
+        (try
+          (let [owner (start-worker! workers f)]
+            (if wait-class
+              (wait-kind! loads k wait-class)
+              (is (= true (deref started 3000 ::timeout))))
+            (let [joiner (start-worker! workers f)]
+              (waiting! joiner)
+              (mr/remove-load-markers!)
+              (let [failure (deref (:result joiner) 3000 ::timeout)]
+                (is (instance? CancellationException failure))
+                (is (= foreign-marker (util/get-entry* f nil)))
+                (.complete finish-compute true)
+                (is (= {:owner-result failure
+                        :computes (if foreign-marker 0 1)
+                        :redis-value foreign-marker
+                        :tracked-load nil}
+                       {:owner-result (deref (:result owner) 3000 ::timeout)
+                        :computes @computes
+                        :redis-value (util/get-entry* f nil)
+                        :tracked-load (.get loads k)})))))
+          (finally
+            (.complete finish-compute true)
+            (stop-workers! workers)))))))
 
 (deftest predicate-invalidation-retains-replacement-owner-test
   (let [l (Loader. util/test-keygen nil nil nil nil nil false (ConcurrentHashMap.) loader/support)
@@ -154,6 +209,89 @@
         (.complete wait nil)
         (stop-workers! workers)))))
 
+(deftest cancelled-owner-abandons-marker-without-interrupt-test
+  (let [l (Loader. util/test-keygen nil nil nil nil nil false (ConcurrentHashMap.) loader/support)
+        k (util/test-key :cancelled-owner)
+        started (promise)
+        resume (CompletableFuture.)
+        cleanup-interrupted? (atom nil)
+        workers (atom [])
+        segment (Segment. (fn []
+                            (deliver started true)
+                            ;; join preserves interruption while waiting for the gate.
+                            (.join resume)
+                            :discarded)
+                          nil "" {})
+        lua car/lua]
+    (with-redefs [car/lua (fn [script keys args]
+                           (when (= script loader/abandon-load-script)
+                             (reset! cleanup-interrupted? (.isInterrupted (Thread/currentThread))))
+                           (lua script keys args))]
+      (try
+        (let [owner (start-worker! workers #(.get l {} segment nil k))]
+          (is (= true (deref started 3000 ::timeout)))
+          ;; Local invalidation leaves marker removal to the owner.
+          (.invalidate l {} k)
+          (.complete resume true)
+          (is (= [b/absent false nil]
+                 [(deref (:result owner) 3000 ::timeout)
+                  @cleanup-interrupted?
+                  (util/get-entry :cancelled-owner)])))
+        (finally
+          (.complete resume true)
+          (stop-workers! workers))))))
+
+(deftest fresh-caller-retries-during-failed-owner-cleanup-test
+  (let [failure (ex-info "First computation failed" {})
+        transformed (ex-info "Transformed failure" {})
+        l (Loader. util/test-keygen nil (fn [_ _] transformed) nil nil nil false
+                   (ConcurrentHashMap.) loader/support)
+        loads (.connMap l {})
+        k (util/test-key :failed-owner)
+        workers (atom [])
+        attempts (atom 0)
+        started (promise)
+        fail-owner (promise)
+        cleanup-started (promise)
+        finish-cleanup (promise)
+        segment (Segment. (fn []
+                            (if (= 1 (swap! attempts inc))
+                              (do (deliver started true)
+                                  @fail-owner
+                                  (throw failure))
+                              :fresh))
+                          nil "" {})
+        call #(.get l {} segment nil k)
+        lua car/lua]
+    (with-redefs [car/lua (fn [script keys args]
+                           (when (= script loader/abandon-load-script)
+                             (deliver cleanup-started true)
+                             @finish-cleanup)
+                           (lua script keys args))]
+      (try
+        (let [owner (start-worker! workers call)]
+          (is (= true (deref started 3000 ::timeout)))
+          (let [joiner (start-worker! workers call)]
+            (waiting! joiner)
+            (deliver fail-owner true)
+            (is (= true (deref cleanup-started 3000 ::timeout)))
+            (let [fresh (start-worker! workers call)]
+              ;; The fresh caller should wait on the Redis marker, not inherit the failure.
+              (eventually! #(or (realized? (:result fresh))
+                                (when-let [^Load load (.get loads k)]
+                                  (.getMaintenanceWait load))))
+              (deliver finish-cleanup true)
+              (is (= [transformed transformed]
+                     (mapv #(deref (:result %) 3000 ::timeout) [owner joiner])))
+              (loader/maintenance-step (.getMaint l) false)
+              (is (= [:fresh :fresh]
+                     [(deref (:result fresh) 3000 ::timeout)
+                      (util/get-entry :failed-owner)])))))
+        (finally
+          (deliver fail-owner true)
+          (deliver finish-cleanup true)
+          (stop-workers! workers))))))
+
 (deftest foreign-owner-keeps-load-and-shares-final-result-test
   (doseq [mode [:value :deleted :invalidation :failure :interruption]]
     (testing (name mode)
@@ -196,8 +334,7 @@
                               :deleted (car/wcar {} (car/del k))
                               :invalidation (car/wcar {}
                                               (car/sadd active-key record)
-                                              (car/hset record id-key 1)
-                                              (car/sadd id-key (keys/entry-sec-index-key util/test-keygen k)))
+                                              (car/hset record id-key 1))
                               nil)
                             observed)))]
           (try
@@ -212,7 +349,10 @@
               (if (= :interruption mode)
                 (.interrupt ^Thread (:thread owner))
                 (do
-                  (when-not (= :failure mode) (util/add-entry :foreign :snapshot))
+                  (when-not (= :failure mode)
+                    (if (= :invalidation mode)
+                      (loader/put-value {} util/test-keygen k (c/with-sec-id :snapshot :tag) nil)
+                      (util/add-entry :foreign :snapshot)))
                   (loader/maintenance-step (.getMaint l) false)))
               (when (#{:value :deleted :invalidation} mode)
                 (is (= true (deref rereading 3000 ::timeout)))
@@ -305,3 +445,123 @@
             (.complete wait nil)
             (.complete replacement nil)
             (stop-workers! workers)))))))
+
+(deftest external-interruption-preserves-flag-and-cleans-marker-test
+  (let [pool (car/connection-pool {:max-total-per-key 2})
+        conn {:pool pool}
+        l (Loader. util/test-keygen nil nil nil nil nil false (ConcurrentHashMap.) loader/support)
+        loads (.connMap l conn)
+        k (util/test-key :external-interrupt)
+        started (promise)
+        failure (ex-info "interrupted computation" {})
+        cleanup-interrupted? (atom :not-called)
+        owner-interrupted-after? (atom nil)
+        workers (atom [])
+        segment (Segment. (fn []
+                            (deliver started true)
+                            (try
+                              (Thread/sleep 10000)
+                              (catch InterruptedException _
+                                ;; Application code restores external interruption before throwing.
+                                (.interrupt (Thread/currentThread))
+                                (throw failure))))
+                          nil "" {})
+        lua car/lua]
+    (with-redefs [car/lua (fn [script ks args]
+                           (when (= script loader/abandon-load-script)
+                             (reset! cleanup-interrupted? (.isInterrupted (Thread/currentThread))))
+                           (lua script ks args))]
+      (try
+        (let [owner (start-worker! workers
+                                   (fn []
+                                     (try
+                                       (.get l conn segment nil k)
+                                       (catch Throwable t t)
+                                       (finally
+                                         (reset! owner-interrupted-after?
+                                                 (.isInterrupted (Thread/currentThread)))
+                                         (Thread/interrupted)))))
+              _ (is (= true (deref started 3000 ::timeout)))
+              joiner (start-worker! workers #(.get l conn segment nil k))]
+          (waiting! joiner)
+          (.interrupt ^Thread (:thread owner))
+          (let [owner-res (deref (:result owner) 3000 ::timeout)
+                joiner-res (deref (:result joiner) 3000 ::timeout)]
+            (is (= {:cleanup-interrupted? false
+                    :owner-failure failure
+                    :owner-suppressed []
+                    :owner-interrupted-after? true
+                    :joiner-failure failure
+                    :redis-after nil
+                    :loads-empty? true}
+                   {:cleanup-interrupted? @cleanup-interrupted?
+                    :owner-failure owner-res
+                    :owner-suppressed (when (instance? Throwable owner-res)
+                                        (vec (.getSuppressed ^Throwable owner-res)))
+                    :owner-interrupted-after? @owner-interrupted-after?
+                    :joiner-failure joiner-res
+                    :redis-after (util/get-entry :external-interrupt)
+                    :loads-empty? (.isEmpty loads)}))))
+        (finally
+          (stop-workers! workers)
+          (.close pool))))))
+
+(deftest if-cached-restores-interrupted-flag-test
+  (testing "real Carmine pool borrow interruption restores the thread interrupt flag"
+    (let [pool (car/connection-pool {:max-total-per-key 1})
+          conn {:pool pool}
+          l (Loader. util/test-keygen nil nil nil nil nil false (ConcurrentHashMap.) loader/support)
+          k (util/test-key :if-cached-interrupt)
+          blocker-key (util/test-key :pool-blocker)
+          segment (Segment. identity nil "" {})
+          workers (atom [])
+          holder-started (promise)]
+      (util/add-entry :if-cached-interrupt :cached-val)
+      (try
+        ;; Hold the single pooled connection with BLPOP so the caller blocks in borrowObject.
+        (let [holder (start-worker! workers
+                                    (fn []
+                                      (deliver holder-started true)
+                                      (car/wcar conn (car/blpop blocker-key 5))))
+              _ (is (= true (deref holder-started 3000 ::timeout)))
+              ;; Give holder time to borrow the single pooled connection.
+              _ (Thread/sleep 50)
+              caller (start-worker! workers
+                                    (fn []
+                                      (try
+                                        (let [res (.ifCached l conn segment k)]
+                                          {:result res
+                                           :interrupted? (.isInterrupted (Thread/currentThread))})
+                                        (finally
+                                          (Thread/interrupted)))))]
+          (waiting! caller)
+          (.interrupt ^Thread (:thread caller))
+          (is (= {:result b/absent :interrupted? true}
+                 (deref (:result caller) 3000 ::timeout)))
+          ;; Release the blocker connection promptly.
+          (car/wcar {} (car/rpush blocker-key "go"))
+          (deref (:result holder) 3000 ::timeout))
+        (finally
+          (car/wcar {} (car/rpush blocker-key "go"))
+          (stop-workers! workers)
+          (.close pool)))))
+
+  (testing "wrapped and direct InterruptedException restore interrupt flag while ordinary errors do not"
+    (let [segment (Segment. identity nil "" {})
+          k (util/test-key :if-cached-cause)
+          run-with-ex (fn [ex]
+                        (let [support (reify memento.redis.poll.LoaderSupport
+                                        (fetchCachedEntry [_ _ _ _ _] (throw ex)))
+                              l (Loader. util/test-keygen nil nil nil nil nil false (ConcurrentHashMap.) support)]
+                          (try
+                            (let [res (.ifCached l {} segment k)]
+                              {:result res
+                               :interrupted? (.isInterrupted (Thread/currentThread))})
+                            (finally
+                              (Thread/interrupted)))))]
+      (are [ex expected-interrupted?]
+        (= {:result b/absent :interrupted? expected-interrupted?}
+           (run-with-ex ex))
+        (ex-info "Carmine connection error" {} (InterruptedException. "borrow")) true
+        (RuntimeException. "outer" (ex-info "middle" {} (InterruptedException. "deep"))) true
+        (ex-info "ordinary failure" {}) false))))

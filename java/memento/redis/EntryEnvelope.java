@@ -98,18 +98,21 @@ public final class EntryEnvelope {
      * must do so explicitly; this method never mutates Redis state.
      */
     public static Object readEnvelope(byte[] env) {
+        if (env == null || env.length == 0) {
+            return EntryMeta.absent;
+        }
+        byte tag = env[0];
+        if (tag != TYPE_PLAIN && tag != TYPE_INDEXED) {
+            return EntryMeta.absent;
+        }
         ByteArrayInputStream bais = new ByteArrayInputStream(env, 1, env.length - 1);
         DataInputStream dis = new DataInputStream(bais);
-        switch (env[0]) {
-            case TYPE_PLAIN:
-                Object value = THAW_FROM_IN.invoke(dis);
-                return value == null ? new EntryMeta(null, false, null) : value;
-            case TYPE_INDEXED:
-                IPersistentSet secIds = (IPersistentSet) THAW_FROM_IN.invoke(dis);
-                return new EntryMeta(THAW_FROM_IN.invoke(dis), false, secIds);
-            default:
-                return EntryMeta.absent;
+        if (tag == TYPE_PLAIN) {
+            Object value = THAW_FROM_IN.invoke(dis);
+            return value == null ? new EntryMeta(null, false, null) : value;
         }
+        IPersistentSet secIds = (IPersistentSet) THAW_FROM_IN.invoke(dis);
+        return new EntryMeta(THAW_FROM_IN.invoke(dis), false, secIds);
     }
 
     /**
