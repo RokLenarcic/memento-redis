@@ -228,7 +228,7 @@
 (def fetch-script (slurp (io/resource "memento/redis/fetch.lua")))
 
 (defn fetch
-  "Fetch a value. See doc/secondary-index-invalidation.md for response shapes.
+  "Fetch a value. See doc/internals.md for response shapes.
 
   Under the wire protocol, `val` comes back as raw bytes (envelope
   bytes for cached values, 17-byte load-marker bytes for foreign / our load

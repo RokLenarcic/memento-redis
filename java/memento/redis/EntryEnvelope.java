@@ -15,7 +15,7 @@ import java.io.IOException;
 public final class EntryEnvelope {
 
     // -------------------------------------------------------------------------
-    // Wire protocol (see doc/secondary-index-invalidation.md)
+    // Wire protocol (see doc/internals.md)
     //
     // All Redis values are framed with a leading discriminator byte:
     //   0x01  plain entry:     [0x01][nippy(value)]

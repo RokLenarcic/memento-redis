@@ -1,14 +1,15 @@
 (ns memento.redis
-  "Settings for Redis cache.
+  "Configuration keys and operational helpers for Memento's Redis cache backend.
 
-  Besides there, the cache also supports these settings from
-  base Memento:
-  - key-fn
-  - ret-fn
-  - evt-fn
-  - ttl
-  - fade
-  - ret-ex-fn"
+  In addition to the settings in this namespace, Redis caches support standard
+  Memento options from `memento.config`:
+  - `key-fn`
+  - `ret-fn`
+  - `ret-ex-fn`
+  - `evt-fn`
+  - `ttl`
+  - `fade`
+  - `id`"
   (:require [memento.core :as core]
             [memento.mount :as mount]
             [memento.multi :as multi]
@@ -22,75 +23,63 @@
            (memento.redis.cache RedisCache)))
 
 (def cache
-  "Value for :memento.core/type setting for redis cache"
+  "Cache type value for `:memento.core/type` to create a Redis-backed cache."
   ::cache)
 
 (def name
-  "Cache name. It is a part of Redis keys' names.
+  "Cache name included in entry keys (defaults to `\"\"`).
 
-  It is useful if you want to cache the same function in two different caches and
-  have them not collide.
-
-  It defaults to empty string."
+  Set a distinct name when multiple caches back the same function (for example
+  via `memento.core/with-caches`) so their entries and `memo-clear-cache!` calls
+  do not collide. Secondary-ID indexes remain shared across cache names on the
+  same Redis database and key generator."
   ::name)
 
 (def conn
-  "Redis connection setting. It can be:
+  "Redis connection setting (required). Accepts:
   - a Carmine connection map
-  - an IDeref object (Var, Atom) which will contain a Carmine connection map (or nil),
-    derefed at each use
-  - a 0-arg fn that will return a Carmine connection map (or nil), evaluated at each use
+  - an `IDeref` (Var, Atom, Delay, Volatile) holding a Carmine connection map or `nil`,
+    dereferenced on each operation
+  - a 0-arg fn returning a Carmine connection map or `nil`, called on each operation
 
-  If an IDeref or 0-arg fn returns nil, caching is bypassed for that operation
-  (the underlying function is called directly and no Redis operations occur)."
+  When an `IDeref` or 0-arg fn returns `nil`, caching is bypassed for that call
+  (the underlying function runs directly with no Redis I/O)."
   ::conn)
 
 (defn sha256
-  "Function that returns a byte array with SHA-256 hash of the canonical
-  serialized form of the object (matching Clojure `=`). Used in conjunction
-  with key-fn to shorten long keys.
+  "Returns a `byte[]` SHA-256 digest of the canonical binary encoding of `o`
+  (matching Clojure `=`).
 
-  Since serialized function arguments are part of the Redis keys,
-  this can lead to functions with large arguments using up a lot of
-  RAM in Redis just due to keys.
-
-  You can write a key-fn that returns a hash of the actual function arguments (or a particular long argument).
-
-  This is a convenience function to achieve that.
-
-  Note that default entry keys already apply LZ4 compression on tails over 8KB."
+  Use with `:memento.core/key-fn` to hash very large arguments into compact
+  fixed-size key tails. Note that default entry keys already apply LZ4
+  compression automatically on tails over 8 KB."
   [o]
   (keys/digest :sha-256 o))
 
 (defn sha1
-  "Function that returns a byte array with SHA-1 hash of the canonical
-  serialized form of the object (matching Clojure `=`). Used in conjunction
-  with key-fn to shorten long keys.
+  "Returns a `byte[]` SHA-1 digest of the canonical binary encoding of `o`
+  (matching Clojure `=`).
 
-  Since serialized function arguments are part of the Redis keys,
-  this can lead to functions with large arguments using up a lot of
-  RAM in Redis just due to keys.
-
-  You can write a key-fn that returns a hash of the actual function arguments (or a particular long argument).
-
-  This is a convenience function to achieve that.
-
-  Note that default entry keys already apply LZ4 compression on tails over 8KB."
+  Use with `:memento.core/key-fn` to hash very large arguments into compact
+  fixed-size key tails. Note that default entry keys already apply LZ4
+  compression automatically on tails over 8 KB."
   [o]
   (keys/digest :sha1 o))
 
 (def keygen
-  "Specify the way the keys are generated. Value is an instance of KeysGenerator protocol.
-
-  If not specified, the default keys generator will be used."
+  "Custom `memento.redis.keys/KeysGenerator` instance controlling Redis key layout.
+  Uses the default canonical binary keys generator when omitted."
   ::keygen)
 
 (def anon-key
-  "Specifies how Memento Segment ID is processed by default KeysGenerator, when ID is a function object.
-  Available settings: :empty, :stringify, defaults to :stringify.
-
-  If :empty, then any function object ID is replaced by empty string.
-  If :stringify, then any function object ID is replaced by (str function)"
+  "Controls how the default `KeysGenerator` encodes a Segment ID when a bare
+  function object is memoized without `:memento.core/id`. Supported values:
+  - `:stringify` (default) — encodes `(str fn-obj)`, avoiding collisions between
+    distinct anonymous functions at the cost of starting cold after JVM restarts
+    or namespace reloads
+  - `:empty` — encodes `nil` instead of the function object, preserving entries
+    across restarts at the risk of collisions if multiple anonymous functions
+    share a cache name without `:memento.core/id`"
   ::anon-key)
 
 (defn- redis-caches [cache]
@@ -101,16 +90,15 @@
     :else []))
 
 (defn nuke!!
-  "Remove all entries created by Memento.
+  "Delete all Memento Redis entries, secondary indexes, and coordination keys.
 
   The 1-arg form accepts a memoized function (or Var) or a cache instance,
   including composed caches (`tiered`, `consulting`, `daisy`), and wipes every
-  Redis tier found.
+  Redis tier found. The 2-arg form accepts a connection and `KeysGenerator`
+  directly.
 
-  The actual database being nuked (connection and database) and key naming schema (KeysGenerator)
-  is determined based on the settings on the Redis cache(s). For most applications pointing this
-  at any memoized function will have the same result, but if you're using multiple different
-  databases or KeysGenerator instances, then only the corresponding database/keys schema is wiped."
+  If your application uses multiple Redis databases or `KeysGenerator`
+  instances, call `nuke!!` once per distinct database and key generator."
   ([memoized-function]
    (let [cache (or (core/active-cache memoized-function) memoized-function)
          targets (distinct
@@ -150,23 +138,27 @@
       (sec-index/retire-conn! ((cache/conf-conn {::conn target}))))))
 
 (defn remove-load-markers!
-  "Cancel in-flight cache loads in this JVM and remove their Redis markers if the
-  tokens still match. Pending callers receive a CancellationException. Report
-  ordinary Redis failures after attempting cleanup on all connections.
+  "Cancel in-flight cache loads in this JVM and immediately release their owned
+  load markers in Redis so other JVMs do not wait for marker leases to expire.
+  Pending local callers receive a `java.util.concurrent.CancellationException`.
 
   Intended for graceful JVM shutdown after the application stops accepting work."
   []
   (loader/remove-load-markers))
 
 (def hit-detect?
-  "Cache setting, if set to true, any returned IObj that was cached in Redis will have
-  meta key :memento.redis/cached? with value true"
+  "Cache setting (boolean, default `false`). When `true`, cached hits whose
+  value implements `clojure.lang.IObj` receive `:memento.redis/cached? true` in
+  their Clojure metadata (including coalesced local waits and `if-cached` hits)."
   ::hit-detect?)
 
 (def ttl-fn
-  "Cache and function bind setting. The function (fn [segment key value]) receives the
-   unwrapped value and returns a duration. If it returns nil, the ttl setting is used.
-   Cannot be combined with fade."
+  "Cache and function-bind setting for per-entry dynamic expiration.
+
+  Takes `(fn [segment redis-key value])`, where `value` is the unwrapped return
+  value and `redis-key` is the encoded Redis key, and returns a Memento duration
+  (e.g. `[10 :m]` or milliseconds) or `nil` to fall back to `:memento.core/ttl`.
+  Cannot be combined with `:memento.core/fade`."
   ::ttl-fn)
 
 (derive ttl-fn mount/shared-conf)
