@@ -12,7 +12,7 @@ For usage and configuration, see the [User Manual](../README.md).
 
 ## Binary Key Format and Canonical Encoding
 
-See `memento.redis.keys` and `memento.redis.canonical` for the implementation.
+See `memento.redis.keys` for the implementation.
 
 ### Default Wire Framing (Format Version 1)
 
@@ -20,21 +20,20 @@ All keys produced by `default-keys-generator` are wrapped in `ByteKey` (a value-
 
 ```text
 wire    = [0x00 0x3C] payload
-payload = [0x01] [canonical(prefix)] [kind] ...
+payload = [0x01] [equibytes(prefix)] [kind] ...
 ```
 
 - Leading `0x00 0x3C` makes Carmine decode `SCAN`, `KEYS`, `SMEMBERS`, and `HKEYS` replies back as exact `byte[]` payloads (with the 2-byte marker stripped) while leaving custom `String`-based `KeysGenerator` implementations unaffected.
 - Leading payload byte `0x01` versions the key layout and guarantees payloads never start with `"NPY"`, avoiding Carmine's legacy Nippy header probe.
 
-### Canonical Encoding and LZ4 Tails
+### Equibytes Encoding and LZ4 Tails
 
-`memento.redis.canonical` produces self-delimiting bytes that match Clojure `=` (`clojure.lang.Util/equiv`) recursively across collections:
+Key components are encoded with [Equibytes](https://github.com/RokLenarcic/equibytes) (`equibytes.core/write-to`), which produces a compact, strictly prefix-free, one-way canonical byte representation:
 
-- Fixed/integral numbers (`Byte`, `Short`, `Integer`, `Long`, `BigInt`, `BigInteger`) share one integer domain; `Float`/`Double` normalize to IEEE-754 `double` (`-0.0` -> `+0.0`); `BigDecimal` strips trailing zeros; `Ratio` stays distinct.
-- Sequential collections (`Sequential`, `java.util.List`) share one tag and decode to vectors; sets and maps canonically sort encoded elements/entries by unsigned byte order; records preserve class identity; `IObj` metadata is ignored everywhere.
-- Unrecognized leaf types fall back to length-prefixed `nippy/freeze-to-out!` (with metadata stripped).
+- All numeric types (`Byte`, `Short`, `Integer`, `Long`, `BigInt`, `BigInteger`, `Float`, `Double`, `Ratio`, `BigDecimal`) use transitive `==` value equivalence via reduced rationals (so `1`, `1.0`, `1M` and `0.1`, `0.1M`, `1/10` match, while `1/3` and `0.3333333333333333` stay distinct).
+- Sequential collections share one tag; unordered maps and sets are sorted by canonical element/entry bytes; records preserve class identity; `IObj` metadata is ignored.
 
-Prefix fields (`prefix`, `cache-name`, `segment-id`, `token`) are always written uncompressed so prefix matching works directly on wire bytes. Variable tails (`args-key`, `secondary-id`) wrap payloads over 8 KB in Nippy LZ4 (`tag 0x14`) when compression shrinks them, leaving the uncompressed prefix intact for `SCAN MATCH` globs (which escape `*`, `?`, `[`, and `\` across all prefix bytes before appending `*`).
+Prefix fields (`prefix`, `cache-name`, `segment-id`, `token`) are written uncompressed so prefix matching works directly on wire bytes. Variable tails (`args-key`, `secondary-id`) are preceded by a 1-byte mode tag (`0x00` raw Equibytes, `0x01` LZ4-compressed Equibytes with a 4-byte big-endian uncompressed length header). Tails exceeding 8 KB are compressed with `io.airlift.compress.lz4.Lz4Compressor` whenever compression shrinks them, leaving the uncompressed prefix intact for `SCAN MATCH` globs (which escape `*`, `?`, `[`, and `\` across all prefix bytes before appending `*`).
 
 ### Redis Key Kinds and Structures
 
@@ -42,14 +41,14 @@ Default key kinds (where `space` defaults to `"M^"` and `sec` defaults to `"MS^"
 
 | Kind | Method / Role | Payload after `[0x00 0x3C]` | Redis Type |
 | :--- | :--- | :--- | :--- |
-| `0x01` | `entry-key` | `[0x01][canonical(space)][0x01][canonical(cache-name)][canonical(segment-id)][tail(args)]` | String |
-| `0x02` | `epoch-key` | `[0x01][canonical(sec)][0x02]` | String (integer counter) |
-| `0x03` | `sec-id-epochs-key` | `[0x01][canonical(sec)][0x03]` | Hash (recent ID epochs + cutoff) |
-| `0x04` | `active-invalidation-records-key` | `[0x01][canonical(sec)][0x04]` | Set of active record keys |
-| `0x05` | `active-invalidation-key` | `[0x01][canonical(sec)][0x05][canonical(token)]` | Hash (leased invalidation record) |
-| `0x06` | `sec-indexes-key` | `[0x01][canonical(sec)][0x06]` | Set of non-empty `id_key`s |
-| `0x07` | `sec-index-id-key` (`id_key`) | `[0x01][canonical(sec)][0x07][tail(sec-id)]` | Set of `entry_indexes_key`s |
-| `0x08` | `entry-sec-index-key` (`entry_indexes_key`) | `[0x01][canonical(sec)][0x08][entry-key-payload-bytes]` | Hash (reverse index for one entry) |
+| `0x01` | `entry-key` | `[0x01][equibytes(space)][0x01][equibytes(cache-name)][equibytes(segment-id)][tail(args)]` | String |
+| `0x02` | `epoch-key` | `[0x01][equibytes(sec)][0x02]` | String (integer counter) |
+| `0x03` | `sec-id-epochs-key` | `[0x01][equibytes(sec)][0x03]` | Hash (recent ID epochs + cutoff) |
+| `0x04` | `active-invalidation-records-key` | `[0x01][equibytes(sec)][0x04]` | Set of active record keys |
+| `0x05` | `active-invalidation-key` | `[0x01][equibytes(sec)][0x05][equibytes(token)]` | Hash (leased invalidation record) |
+| `0x06` | `sec-indexes-key` | `[0x01][equibytes(sec)][0x06]` | Set of non-empty `id_key`s |
+| `0x07` | `sec-index-id-key` (`id_key`) | `[0x01][equibytes(sec)][0x07][tail(sec-id)]` | Set of `entry_indexes_key`s |
+| `0x08` | `entry-sec-index-key` (`entry_indexes_key`) | `[0x01][equibytes(sec)][0x08][entry-key-payload-bytes]` | Hash (reverse index for one entry) |
 
 Each `entry_indexes_key` reverse hash has the shape:
 
@@ -70,9 +69,8 @@ Custom implementations of `memento.redis.keys/KeysGenerator` (configured via `:m
 1. **Collision-free keyspace:** Entry keys (`entry-key`), reverse-index keys (`entry-sec-index-key`), secondary-ID set keys (`sec-index-id-key`), active-invalidation keys (`active-invalidation-key`), and singleton coordination keys (`epoch-key`, `sec-id-epochs-key`, `active-invalidation-records-key`, `sec-indexes-key`) must never collide.
 2. **Ownership predicates filter `SCAN` matches:** `entry-key?`, `cache-key?`, and `segment-key?` are applied both to locally tracked keys and to Carmine-decoded `SCAN` batches during `as-map`, `memo-clear!`, and `memo-clear-cache!`. Metadata keys must **never** satisfy `entry-key?` or `cache-key?`.
 3. **Consistent argument sequence encoding:** With Memento's default `key-fn`, `args-key` is `nil` for 0-arg calls or an `ISeq` whose concrete class varies across direct calls (`ArraySeq`), `apply`, `if-cached` (`PersistentList`), and `memo-add!`. Encode equal argument sequences identically.
-4. **Reversible entry keys for `as-map`:** `entry-segment-and-args` must extract `[segment-id args-key]` and `entry-args-key` must extract `args-key` from Carmine-decoded entry keys if `as-map` is used.
-5. **Domain-scoped secondary indexes:** Secondary-index and invalidation keys do not take `cache-name`; they are shared across all cache names using that connection and key generator, while `cache-name` isolates entry keys and `memo-clear-cache!` only.
-6. **`base-wildcard-keys`:** Must return glob pattern(s) matching every entry and metadata key created by the generator so `memento.redis/nuke!!` can wipe the domain cleanly.
+4. **Domain-scoped secondary indexes:** Secondary-index and invalidation keys do not take `cache-name`; they are shared across all cache names using that connection and key generator, while `cache-name` isolates entry keys and `memo-clear-cache!` only.
+5. **`base-wildcard-keys`:** Must return glob pattern(s) matching every entry and metadata key created by the generator so `memento.redis/nuke!!` can wipe the domain cleanly.
 
 ## Entry Value Wire Protocol
 
@@ -80,11 +78,12 @@ Every value stored under an `entry-key` begins with a single discriminator byte 
 
 | Byte | Shape | Wire Layout |
 | :--- | :--- | :--- |
-| `0x01` | Plain entry | `[0x01][nippy(value)]` |
-| `0x02` | Indexed entry | `[0x02][nippy(secIds)][nippy(value)]` |
+| `0x01` | Plain entry | `[0x01][nippy(value)][optional nippy/freeze([segment-id args-key])]` |
+| `0x02` | Indexed entry | `[0x02][nippy(secIds)][nippy(value)][optional nippy/freeze([segment-id args-key])]` |
 | `0x03` | Load marker | `[0x03][16-byte big-endian UUID]` (17 bytes total) |
 
-- `EntryMeta` wrappers are unwrapped at serialization time (`EntryEnvelope.writeEnvelope`): plain entries serialize only the value, indexed entries serialize the secondary-ID set followed by the value, and `do-not-cache` results are never written to Redis.
+- `EntryMeta` wrappers are unwrapped at serialization time (`EntryEnvelope.writeEnvelope`): plain entries serialize the value, indexed entries serialize the secondary-ID set followed by the value, and `do-not-cache` results are never written to Redis.
+- Because Equibytes keys are one-way, cache writes append `[segment-id args-key]` frozen via `nippy/freeze` (automatically LZ4-compressed when over 8 KB) at the end of the envelope so `as-map` can recover segment IDs and projected argument keys without reversible Redis keys. Hot-path reads (`EntryEnvelope.readEnvelope`) stop immediately after decoding `value` and never read the trailing metadata. If `[segment-id args-key]` contains a type Nippy cannot freeze, the trailing metadata is omitted and `as-map` falls back to the Redis key.
 - Stored indexed envelopes do not carry a write epoch; epochs validate in-flight completions only, while secondary-index deletion removes already-stored entries.
 - **Legacy plain-indexed entries:** Versions prior to 3.0.40 wrote indexed entries with `0x01` envelopes and recorded secondary IDs only in `entry_indexes_key`. `fetch.lua` detects `first_byte == 0x01` with an existing `entry_indexes_key` (`legacy_indexed == 1`), allowing `Loader.readEntry` to return the value locally while wrapping it in `EntryMeta.doNotCache` so composed upstream tiers cannot cache a copy lacking secondary IDs.
 - Unknown discriminator bytes are defensively deleted (`DEL`) on read to prevent livelock on corrupt or pre-2.0 keys.

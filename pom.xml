@@ -27,6 +27,11 @@
     </dependency>
     <dependency>
       <groupId>org.clojars.roklenarcic</groupId>
+      <artifactId>equibytes</artifactId>
+      <version>0.1.16</version>
+    </dependency>
+    <dependency>
+      <groupId>org.clojars.roklenarcic</groupId>
       <artifactId>memento</artifactId>
       <version>3.1.104</version>
     </dependency>

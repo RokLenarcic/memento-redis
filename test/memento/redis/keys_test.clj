@@ -1,6 +1,7 @@
 (ns memento.redis.keys-test
   (:require [clojure.string :as str]
             [clojure.test :refer :all]
+            [equibytes.core :as eb]
             [memento.config :as mc]
             [memento.core :as m]
             [memento.redis :as mr]
@@ -8,7 +9,11 @@
             [memento.redis.test-util :as util]
             [taoensso.carmine :as car]
             [taoensso.carmine.protocol :as p])
-  (:import (memento.base Segment)
+  (:import (io.airlift.compress.lz4 Lz4Decompressor)
+           (java.io ByteArrayOutputStream)
+           (java.nio ByteBuffer)
+           (java.util Arrays Random)
+           (memento.base Segment)
            (memento.redis.keys ByteKey)))
 
 (use-fixtures :each util/fixture-wipe)
@@ -30,7 +35,7 @@
             :same-hash? (= (.hashCode k1) (.hashCode k2))
             :distinct? (not= k1 k3)
             :payload-roundtrip? (= k1 (keys/payload->byte-key
-                                        (java.util.Arrays/copyOfRange ^bytes (p/byte-str k1) 2 (alength ^bytes (p/byte-str k1)))))
+                                        (Arrays/copyOfRange ^bytes (p/byte-str k1) 2 (alength ^bytes (p/byte-str k1)))))
             :wire-starts-with-bs-bin? (= [0 60 1] (vec (take 3 (p/byte-str k1))))}))))
 
 (deftest keyscan-test
@@ -60,14 +65,10 @@
                    active-invalidation-key entry-sec-index-key]]
     (is (= {:all-distinct? true
             :entry-key? true
-            :meta-entry-keys (mapv #(keys/entry-key? kg cache-name %) meta-keys)
-            :extracted-seg-and-args ["e" [1]]
-            :extracted-args [1]}
+            :meta-entry-keys (mapv (constantly false) meta-keys)}
            {:all-distinct? (= (inc (count meta-keys)) (count (set (conj meta-keys entry-key))))
             :entry-key? (keys/entry-key? kg cache-name entry-key)
-            :meta-entry-keys (mapv #(keys/entry-key? kg cache-name %) meta-keys)
-            :extracted-seg-and-args (keys/entry-segment-and-args kg entry-key)
-            :extracted-args (keys/entry-args-key kg entry-key)}))
+            :meta-entry-keys (mapv #(keys/entry-key? kg cache-name %) meta-keys)}))
     (car/wcar {}
       (car/set epoch-key 1)
       (car/set sec-id-epochs-key 1)
@@ -94,7 +95,7 @@
         seg-glob (Segment. identity identity "A*?\\[\\]B" {})
         seg-vec (Segment. identity identity [:adder 3] {})
         seg-kw (Segment. identity identity ::my-seg {})
-        ;; Lengths 42, 63, 91, 92 exercise varint length bytes that equal * ? [ \
+        ;; Lengths 42, 63, 91, 92 exercise length bytes that equal * ? [ \
         seg-42 (Segment. identity identity (apply str (repeat 42 "x")) {})
         seg-63 (Segment. identity identity (apply str (repeat 63 "y")) {})
         seg-91 (Segment. identity identity (apply str (repeat 91 "z")) {})
@@ -120,27 +121,62 @@
               :let [k (keys/entry-key kg cname seg args)
                     matched (car/wcar {} (car/keys (keys/segment-wildcard-key kg cname seg)))]]
         (is (= {:matched #{k}
-                :seg-pred true
-                :seg-and-args [(.getId ^Segment seg) args]
-                :args args}
+                :seg-pred true}
                {:matched (util/key-set matched)
-                :seg-pred (every? #(keys/segment-key? kg cname seg %) matched)
-                :seg-and-args (keys/entry-segment-and-args kg (first matched))
-                :args (keys/entry-args-key kg (first matched))}))))
+                :seg-pred (every? #(keys/segment-key? kg cname seg %) matched)}))))
     (testing "cache wildcard isolates cache names 'c' vs 'cb' vs 'c*?[\\]' vs ::kw-cache"
-      (is (= (into #{} (for [[cname seg args] entries :when (= cname "c")]
-                         (keys/entry-key kg cname seg args)))
-             (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg "c"))))))
-      (is (= #{(keys/entry-key kg "cb" seg-a [1])}
-             (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg "cb"))))))
-      (is (= #{(keys/entry-key kg "c*?[\\]" seg-glob [1])}
-             (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg "c*?[\\]")))))
-          "glob metacharacters in cache-name are escaped")
-      (is (= #{(keys/entry-key kg ::kw-cache seg-vec [9])}
-             (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg ::kw-cache)))))))))
+      (is (= {:c (into #{} (for [[cname seg args] entries :when (= cname "c")]
+                             (keys/entry-key kg cname seg args)))
+              :cb #{(keys/entry-key kg "cb" seg-a [1])}
+              :glob #{(keys/entry-key kg "c*?[\\]" seg-glob [1])}
+              :kw #{(keys/entry-key kg ::kw-cache seg-vec [9])}}
+             {:c (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg "c"))))
+              :cb (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg "cb"))))
+              :glob (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg "c*?[\\]"))))
+              :kw (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg ::kw-cache))))})))))
+
+(deftest lz4-tail-compression-test
+  (let [prefix (byte-array [1 2 3 4])
+        big-compressible (apply str (repeat 12000 "a"))
+        out1 (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
+        res1 (keys/finish-with-tail! out1 big-compressible)
+        out1b (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
+        res1b (keys/finish-with-tail! out1b big-compressible)
+        uncompressed-len (.getInt (ByteBuffer/wrap res1 5 4))
+        decompressed (byte-array uncompressed-len)
+        _ (.decompress (Lz4Decompressor.) res1 9 (- (alength res1) 9) decompressed 0 uncompressed-len)
+        rng (Random. 42)
+        incompressible (byte-array 10000)
+        _ (.nextBytes rng incompressible)
+        out2 (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
+        res2 (keys/finish-with-tail! out2 incompressible)
+        out3 (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
+        res3 (keys/finish-with-tail! out3 :small)]
+    (is (= {:prefix-preserved-1? true
+            :compressed-tag? true
+            :deterministic? true
+            :shrunk? true
+            :decompressed-matches-equibytes? true
+            :prefix-preserved-2? true
+            :incompressible-raw-tag? true
+            :incompressible-matches-equibytes? true
+            :small-raw-tag? true
+            :small-matches-equibytes? true}
+           {:prefix-preserved-1? (Arrays/equals prefix (Arrays/copyOf res1 4))
+            :compressed-tag? (= 1 (aget res1 4))
+            :deterministic? (Arrays/equals res1 res1b)
+            :shrunk? (< (alength res1) 1000)
+            :decompressed-matches-equibytes? (Arrays/equals (eb/serialize big-compressible) decompressed)
+            :prefix-preserved-2? (Arrays/equals prefix (Arrays/copyOf res2 4))
+            :incompressible-raw-tag? (= 0 (aget res2 4))
+            :incompressible-matches-equibytes? (Arrays/equals (eb/serialize incompressible)
+                                                              (Arrays/copyOfRange res2 5 (alength res2)))
+            :small-raw-tag? (= 0 (aget res3 4))
+            :small-matches-equibytes? (Arrays/equals (eb/serialize :small)
+                                                     (Arrays/copyOfRange res3 5 (alength res3)))}))))
 
 (deftest compressed-large-args-still-match-wildcards-test
-  ;; Arguments exceeding Nippy's 8KB LZ4 threshold compress only the args tail;
+  ;; Arguments exceeding the 8KB LZ4 threshold compress only the args tail;
   ;; cache/segment/base wildcards, as-map, memo-clear!, and nuke!! still find them.
   (let [big-arg (apply str (repeat 12000 "a"))
         f (m/memo (fn [s] (count s))
@@ -207,38 +243,42 @@
 (deftest canonical-key-equality-test
   (let [kg util/test-keygen
         seg1 (Segment. identity identity (with-meta [:adder (int 3) (array-map :a 1 :b 2)] {:m 1}) {})
-        seg2 (Segment. identity identity (list :adder (long 3) (array-map :b 2 :a 1)) {})
+        seg2 (Segment. identity identity (list :adder 3.0 (array-map :b 2M :a 1N)) {})
         cname1 (array-map :tenant (int 1) :env :prod)
-        cname2 (hash-map :env :prod :tenant 1N)
-        k1 (keys/entry-key kg cname1 seg1 (seq [(array-map :a 1 :b 2) (sorted-set :y :x) 1.0M]))
-        k2 (keys/entry-key kg cname2 seg2 (list (hash-map :b 2 :a 1) #{:x :y} 1M))]
-    (testing "entry-key, wildcards, predicates, and as-map follow Clojure equality"
+        cname2 (hash-map :env :prod :tenant 1.0)
+        k1 (keys/entry-key kg cname1 seg1 (seq [(array-map :a 1 :b 2) (sorted-set :y :x) 0.1M]))
+        k2 (keys/entry-key kg cname2 seg2 (list (hash-map :b 2 :a 1) #{:x :y} 1/10))]
+    (testing "entry-key, wildcards, and predicates follow Equibytes canonical equivalence"
       (car/wcar {} (car/set k1 1))
       (is (= {:keys-equal? true
               :same-hash? true
               :cache-match #{k1}
               :seg-match #{k1}
               :cache-pred true
-              :seg-pred true
-              :seg-and-args [[:adder 3 {:a 1 :b 2}] [{:a 1 :b 2} #{:x :y} 1M]]
-              :args [{:a 1 :b 2} #{:x :y} 1M]}
+              :seg-pred true}
              {:keys-equal? (= k1 k2)
               :same-hash? (= (.hashCode k1) (.hashCode k2))
               :cache-match (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg cname2))))
               :seg-match (util/key-set (car/wcar {} (car/keys (keys/segment-wildcard-key kg cname2 seg2))))
               :cache-pred (keys/cache-key? kg cname2 k1)
-              :seg-pred (keys/segment-key? kg cname2 seg2 k1)
-              :seg-and-args (keys/entry-segment-and-args kg k1)
-              :args (keys/entry-args-key kg k1)})))
-    (testing "sec-index-id-key follows Clojure equality across nested structures"
+              :seg-pred (keys/segment-key? kg cname2 seg2 k1)})))
+    (testing "sec-index-id-key follows Equibytes equivalence across nested structures and numbers"
       (are [a b] (= (keys/sec-index-id-key kg a) (keys/sec-index-id-key kg b))
         (array-map :a 1 :b 2) (array-map :b 2 :a 1)
         (int 1) (long 1)
+        1 1.0
+        1 1M
         1.0M 1.00M
+        0.1 1/10
+        0.1M 1/10
+        -0.0 0.0
         #{:a :b} (sorted-set :b :a)
         [1 2] '(1 2)
         (with-meta [:user {:id (int 1) :roles #{:a :b}}] {:m 1})
-        (list :user (array-map :roles (sorted-set :b :a) :id 1N))))))
+        (list :user (array-map :roles (sorted-set :b :a) :id 1N))))
+    (testing "exact rationals remain distinct from truncated floating-point approximations"
+      (is (not= (keys/sec-index-id-key kg 1/3)
+                (keys/sec-index-id-key kg 0.3333333333333333))))))
 
 (deftest hoisted-key-predicates-test
   (let [kg util/test-keygen
@@ -250,7 +290,7 @@
         epoch-k (keys/epoch-key kg)
         payload-of (fn [bk]
                      (let [^bytes wire (p/byte-str bk)]
-                       (java.util.Arrays/copyOfRange wire 2 (alength wire))))
+                       (Arrays/copyOfRange wire 2 (alength wire))))
         candidates [k-a k-b k-other-cache epoch-k (payload-of k-a) (payload-of k-b) "unrelated"]
         cache-pred (keys/cache-key-pred kg "c1")
         seg-pred (keys/segment-key-pred kg "c1" seg-a)

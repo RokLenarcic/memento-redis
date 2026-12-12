@@ -17,11 +17,12 @@
   ICache
   (conf [this] conf)
   (cached [this segment args]
-    (let [{:keys [conn key-fn]} fns]
+    (let [{:keys [conn args-key-fn entry-key-fn]} fns]
       (if-let [c (conn)]
-        (let [k (key-fn segment args)]
+        (let [args-key (args-key-fn segment args)
+              k (entry-key-fn segment args-key)]
           (loop []
-            (let [ret (.get lookup c segment args k)]
+            (let [ret (.get lookup c segment args args-key k)]
               (if (identical? EntryMeta/absent ret) (recur) ret))))
         (.invokeUncached lookup segment args))))
   (ifCached [this segment args]
@@ -65,9 +66,9 @@
       this))
   (addEntries [this segment args-to-vals]
     (when (seq args-to-vals)
-      (let [{:keys [key-fn conn]} fns]
+      (let [{:keys [args-key-fn entry-key-fn conn]} fns]
         (when-let [c (conn)]
-          (.putEntries lookup c segment args-to-vals key-fn))))
+          (.putEntries lookup c segment args-to-vals args-key-fn entry-key-fn))))
     this)
   (asMap [this]
     (let [{:keys [conn keygen]} fns]
@@ -76,8 +77,9 @@
           c
           (keys/cache-wildcard-key keygen cname)
           (keys/entry-key-pred keygen cname)
-          #(keys/entry-segment-and-args keygen %)
-          #(EntryEnvelope/readEnvelopeIfEntry %))
+          (fn [k raw]
+            (when-let [[key-meta val] (EntryEnvelope/readAsMapEntry raw)]
+              [(if (some? key-meta) key-meta (keys/normalize-key k)) val])))
         {})))
   (asMap [this segment]
     (let [{:keys [conn keygen]} fns]
@@ -86,8 +88,9 @@
           c
           (keys/segment-wildcard-key keygen cname segment)
           (keys/segment-key-pred keygen cname segment)
-          #(keys/entry-args-key keygen %)
-          #(EntryEnvelope/readEnvelopeIfEntry %))
+          (fn [k raw]
+            (when-let [[key-meta val] (EntryEnvelope/readAsMapEntry raw)]
+              [(if (some? key-meta) (second key-meta) (keys/normalize-key k)) val])))
         {}))))
 
 (defn conf-cache-name [conf]
@@ -122,13 +125,18 @@
                            :val anon-key
                            :supported (set (keys default-keygens))}))))))
 
+(defn conf-args-key-fn [conf]
+  (if-let [key-fn (mc/key-fn conf)]
+    (fn [^Segment segment args]
+      (key-fn ((.getKeyFn segment) (seq args))))
+    (fn [^Segment segment args]
+      ((.getKeyFn segment) (seq args)))))
+
 (defn conf-key-fn [kg conf]
-  (let [cache-name (conf-cache-name conf)]
-    (if-let [key-fn (mc/key-fn conf)]
-      (fn [^Segment segment args]
-        (keys/entry-key kg cache-name segment (key-fn ((.getKeyFn segment) (seq args)))))
-      (fn [^Segment segment args]
-        (keys/entry-key kg cache-name segment ((.getKeyFn segment) (seq args)))))))
+  (let [cache-name (conf-cache-name conf)
+        args-key-fn (conf-args-key-fn conf)]
+    (fn [^Segment segment args]
+      (keys/entry-key kg cache-name segment (args-key-fn segment args)))))
 
 (defn registering-conn
   ([conn keygen]
@@ -151,9 +159,16 @@
          current)))))
 
 (defn functions [conf]
-  (let [kg (conf-keygen conf)]
+  (let [kg (conf-keygen conf)
+        cname (conf-cache-name conf)
+        args-key-fn (conf-args-key-fn conf)
+        entry-key-fn (fn [^Segment segment args-key]
+                       (keys/entry-key kg cname segment args-key))]
     {:conn (registering-conn (conf-conn conf) kg (:memento.redis/conn conf))
-     :key-fn (conf-key-fn kg conf)
+     :args-key-fn args-key-fn
+     :entry-key-fn entry-key-fn
+     :key-fn (fn [^Segment segment args]
+               (entry-key-fn segment (args-key-fn segment args)))
      :ret-fn (mc/ret-fn conf)
      :keygen kg}))
 

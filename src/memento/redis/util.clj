@@ -2,8 +2,7 @@
   (:require [memento.redis.keys :as keys]
             [taoensso.carmine :as car])
   (:import (java.util ArrayList)
-           (java.util.concurrent ExecutionException)
-           (memento.base EntryMeta)))
+           (java.util.concurrent ExecutionException)))
 
 (defn fatal-error?
   "Returns true for JVM-level errors that maintenance loops should not swallow."
@@ -65,13 +64,11 @@
 
 (defn kv-by-pattern-raw
   "Like kv-by-pattern but reads values with car/parse-raw so each value is a
-  byte[] (or nil for missing keys). Applies val-xf-fn to each raw value, skips
-  EntryMeta/absent results, and unwraps EntryMeta values before adding them.
-
-  Used by cache.clj/asMap to expose decoded entry values where val-xf-fn
-  decodes Redis entry envelopes. Nil is a legitimate cached value; EntryMeta/absent
-  is the explicit sentinel for in-flight load markers (0x03) and ignored values."
-  [conn key key-pred key-xf-fn val-xf-fn]
+  byte[] (or nil for missing keys). Calls entry-fn with [k raw-val]; returns a
+  2-element [map-key map-val] to include the entry, or nil to skip it (e.g.
+  in-flight load markers or missing/unknown values). Nil is a legitimate
+  map-val."
+  [conn key key-pred entry-fn]
   (car/wcar conn
     (car/return
       (transduce
@@ -80,11 +77,7 @@
                   (when (seq matched-keys)
                     (let [raw-vals (car/with-replies
                                      (car/parse-raw (apply car/mget matched-keys)))
-                          pairs (->> (map vector matched-keys raw-vals)
-                                      (keep (fn [[k v]]
-                                              (let [xv (val-xf-fn v)]
-                                                (when-not (identical? EntryMeta/absent xv)
-                                                  [(key-xf-fn k) (EntryMeta/unwrap xv)])))))]
+                          pairs (remove nil? (map entry-fn matched-keys raw-vals))]
                       (when (seq pairs)
                         (apply concat pairs)))))))
         (completing (fn [acc kv-seq] (apply assoc acc kv-seq)))

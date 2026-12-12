@@ -47,8 +47,8 @@
   ::conn)
 
 (defn sha256
-  "Returns a `byte[]` SHA-256 digest of the canonical binary encoding of `o`
-  (matching Clojure `=`).
+  "Returns a `byte[]` SHA-256 digest of the Equibytes canonical binary encoding
+  of `o` (value-based equivalence with transitive numeric `==`).
 
   Use with `:memento.core/key-fn` to hash very large arguments into compact
   fixed-size key tails. Note that default entry keys already apply LZ4
@@ -57,8 +57,8 @@
   (keys/digest :sha-256 o))
 
 (defn sha1
-  "Returns a `byte[]` SHA-1 digest of the canonical binary encoding of `o`
-  (matching Clojure `=`).
+  "Returns a `byte[]` SHA-1 digest of the Equibytes canonical binary encoding
+  of `o` (value-based equivalence with transitive numeric `==`).
 
   Use with `:memento.core/key-fn` to hash very large arguments into compact
   fixed-size key tails. Note that default entry keys already apply LZ4

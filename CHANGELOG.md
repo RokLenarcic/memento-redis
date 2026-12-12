@@ -10,10 +10,13 @@ before cutover.
 ### Breaking Changes
 
 - Requires Memento `3.1.104` or later.
-- **Canonical binary key and digest format:** Default Redis keys (`default-keys-generator`) and
-  `memento.redis/sha1` / `memento.redis/sha256` now use a canonical binary encoding matching
-  Clojure `=`, with automatic LZ4 compression on argument and secondary-ID tails over 8 KB.
-  Existing 3.0 keys and digest-based keys will not match 3.1 lookups or invalidations.
+- **Equibytes canonical binary key and digest format:** Default Redis keys (`default-keys-generator`)
+  and `memento.redis/sha1` / `memento.redis/sha256` now use [Equibytes](https://github.com/RokLenarcic/equibytes)
+  canonical encoding (value-based equivalence with transitive numeric `==`, where `1`, `1.0`, and `1M`
+  share a key), with automatic LZ4 compression on argument and secondary-ID tails over 8 KB.
+  `as-map` recovers segment IDs and projected argument keys from optional trailing metadata in
+  `EntryEnvelope` rather than deserializing Redis keys. Existing 3.0 keys and digest-based keys will
+  not match 3.1 lookups or invalidations.
 - `memento.redis.load_marker_fade` must now be at least `5` seconds (default `5`), and
   `memento.redis.daemon_interval` is validated against one third of both
   `memento.redis.load_marker_fade` and `memento.redis.active_invalidation_fade`.

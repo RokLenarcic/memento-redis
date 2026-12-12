@@ -284,25 +284,33 @@
         (sec-index/register-index! conn (second key-list)))
       ret)))
 
-(defn put-value [conn kg k value expire]
-  (let [sec-ids (when (instance? EntryMeta value)
-                  (let [entry ^EntryMeta value]
-                    (when (.isNoCache entry)
-                      (throw (IllegalArgumentException. "Cannot store a no-cache EntryMeta")))
-                    (.getSecIds entry)))
-        values {:v (car/raw (EntryEnvelope/writeEnvelope value))
-                :ttl-ms (or expire -1)}]
-    (if-let [sec-ids (seq sec-ids)]
-      (let [key-list (sec-index/keys-param-for-sec-idx kg k sec-ids)
-            ret (car/wcar conn (car/lua put-value-w-sec-script key-list values))]
-        (when (= 1 ret)
-          (sec-index/register-index! conn (second key-list))))
-      (car/wcar conn
-        (car/lua put-value-script
-                 {:k k
-                  :entry-indexes-key (keys/entry-sec-index-key kg k)
-                  :indexes-key (keys/sec-indexes-key kg)}
-                 values)))))
+(defn put-value
+  ([conn kg k value expire]
+   (put-value conn kg k value expire nil nil false))
+  ([conn kg k value expire segment args-key]
+   (put-value conn kg k value expire segment args-key true))
+  ([conn kg k value expire segment args-key include-key-meta?]
+   (let [sec-ids (when (instance? EntryMeta value)
+                   (let [entry ^EntryMeta value]
+                     (when (.isNoCache entry)
+                       (throw (IllegalArgumentException. "Cannot store a no-cache EntryMeta")))
+                     (.getSecIds entry)))
+         envelope (if include-key-meta?
+                    (EntryEnvelope/writeEnvelope value (keys/segment-id kg segment) args-key)
+                    (EntryEnvelope/writeEnvelope value))
+         values {:v (car/raw envelope)
+                 :ttl-ms (or expire -1)}]
+     (if-let [sec-ids (seq sec-ids)]
+       (let [key-list (sec-index/keys-param-for-sec-idx kg k sec-ids)
+             ret (car/wcar conn (car/lua put-value-w-sec-script key-list values))]
+         (when (= 1 ret)
+           (sec-index/register-index! conn (second key-list))))
+       (car/wcar conn
+         (car/lua put-value-script
+                  {:k k
+                   :entry-indexes-key (keys/entry-sec-index-key kg k)
+                   :indexes-key (keys/sec-indexes-key kg)}
+                  values))))))
 
 (def support
   (reify LoaderSupport
@@ -327,24 +335,33 @@
                     :load 0
                     :load-marker (car/raw (byte-array 0))
                     :load-ms 0}))))
-    (completeLoad [this conn key-list value load expire]
+    (completeLoad [this conn key-list value load expire segment args-key]
       ;; Serialize the loader result at the Redis boundary. completeLoad is only
       ;; used by claimed loader paths, so the marker is always a real UUID.
-      (let [values {:load-marker (car/raw (.loadMarkerBytes ^Load load))
-                    :v (car/raw (EntryEnvelope/writeEnvelope value))
+      (let [kg (.getKeysGenerator ^Load load)
+            envelope (if segment
+                       (EntryEnvelope/writeEnvelope value (keys/segment-id kg segment) args-key)
+                       (EntryEnvelope/writeEnvelope value))
+            values {:load-marker (car/raw (.loadMarkerBytes ^Load load))
+                    :v (car/raw envelope)
                     :ttl-ms (or expire -1)
                     :validation-epoch (or (.getValidationEpoch ^Load load) -1)}]
         (complete-load conn key-list values)))
-    (putValue [this conn kg k value expire]
-      (put-value conn kg k value expire))
-    (putValues [this conn kg keys values expire]
-      (car/wcar conn
-        (car/lua bulk-set
-                  (into [(keys/sec-indexes-key kg)]
-                        (mapcat #(vector % (keys/entry-sec-index-key kg %)))
-                        keys)
-                  (conj (mapv #(car/raw (EntryEnvelope/writeEnvelope %)) values)
-                        (or expire -1)))))
+    (putValue [this conn kg k value expire segment args-key]
+      (if segment
+        (put-value conn kg k value expire segment args-key)
+        (put-value conn kg k value expire)))
+    (putValues [this conn kg keys values expire segment args-keys]
+      (let [seg-id (when segment (keys/segment-id kg segment))
+            envelopes (if (and segment args-keys)
+                        (mapv #(car/raw (EntryEnvelope/writeEnvelope %1 seg-id %2)) values args-keys)
+                        (mapv #(car/raw (EntryEnvelope/writeEnvelope %)) values))]
+        (car/wcar conn
+          (car/lua bulk-set
+                    (into [(keys/sec-indexes-key kg)]
+                          (mapcat #(vector % (keys/entry-sec-index-key kg %)))
+                          keys)
+                    (conj envelopes (or expire -1))))))
     (abandonLoad [this conn key load]
       (long
         (car/wcar conn

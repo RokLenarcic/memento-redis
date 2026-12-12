@@ -2,6 +2,7 @@ package memento.redis.poll;
 
 import clojure.lang.IPersistentSet;
 import clojure.lang.IPersistentVector;
+import memento.base.Segment;
 
 import java.util.List;
 
@@ -36,11 +37,14 @@ public interface LoaderSupport {
 
     IPersistentVector fetchCachedEntry(Object conn, Object keysGenerator, Object k, Object fadeMs);
 
-    int completeLoad(Object conn, IPersistentVector keys, Object value, Load load, Long expire);
+    int completeLoad(Object conn, IPersistentVector keys, Object value, Load load, Long expire,
+                     Segment segment, Object argsKey);
 
-    void putValue(Object conn, Object keysGenerator, Object key, Object value, Long expire);
+    void putValue(Object conn, Object keysGenerator, Object key, Object value, Long expire,
+                  Segment segment, Object argsKey);
 
-    void putValues(Object conn, Object keysGenerator, List<Object> keys, List<Object> values, Long expire);
+    void putValues(Object conn, Object keysGenerator, List<Object> keys, List<Object> values, Long expire,
+                   Segment segment, List<Object> argsKeys);
 
     int abandonLoad(Object conn, Object key, Load load);
 

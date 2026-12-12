@@ -68,11 +68,12 @@ public class Loader {
     }
 
 
-    public void putEntries(Object conn, Segment segment, IPersistentMap argsToVals, IFn keyFn) {
+    public void putEntries(Object conn, Segment segment, IPersistentMap argsToVals, IFn argsKeyFn, IFn entryKeyFn) {
         HashMap<Long, ArrayList<EntryPut>> plainByExpiry = new HashMap<>();
         for (ISeq seq = argsToVals.seq(); seq != null; seq = seq.next()) {
             IMapEntry e = (IMapEntry) seq.first();
-            Object key = keyFn.invoke(segment, e.key());
+            Object argsKey = argsKeyFn.invoke(segment, e.key());
+            Object key = entryKeyFn.invoke(segment, argsKey);
             Object value = e.val();
             IPersistentSet secIds = secIds(value);
             Long expire = expiryMs(segment, key, value);
@@ -80,9 +81,9 @@ public class Loader {
                 continue;
             }
             if (secIds != null && secIds.count() > 0) {
-                s.putValue(conn, keysGenerator, key, value, expire);
+                s.putValue(conn, keysGenerator, key, value, expire, segment, argsKey);
             } else {
-                plainByExpiry.computeIfAbsent(expire, x -> new ArrayList<>()).add(new EntryPut(key, value));
+                plainByExpiry.computeIfAbsent(expire, x -> new ArrayList<>()).add(new EntryPut(key, argsKey, value));
             }
         }
         for (Map.Entry<Long, ArrayList<EntryPut>> e : plainByExpiry.entrySet()) {
@@ -90,13 +91,15 @@ public class Loader {
             for (int offset = 0; offset < puts.size(); offset += 100) {
                 int end = Math.min(offset + 100, puts.size());
                 ArrayList<Object> keys = new ArrayList<>(end - offset);
+                ArrayList<Object> argsKeys = new ArrayList<>(end - offset);
                 ArrayList<Object> values = new ArrayList<>(end - offset);
                 for (int i = offset; i < end; i++) {
                     EntryPut put = puts.get(i);
                     keys.add(put.key);
+                    argsKeys.add(put.argsKey);
                     values.add(put.value);
                 }
-                s.putValues(conn, keysGenerator, keys, values, e.getKey());
+                s.putValues(conn, keysGenerator, keys, values, e.getKey(), segment, argsKeys);
             }
         }
     }
@@ -114,10 +117,12 @@ public class Loader {
 
     private static final class EntryPut {
         private final Object key;
+        private final Object argsKey;
         private final Object value;
 
-        private EntryPut(Object key, Object value) {
+        private EntryPut(Object key, Object argsKey, Object value) {
             this.key = key;
+            this.argsKey = argsKey;
             this.value = value;
         }
     }
@@ -235,6 +240,10 @@ public class Loader {
      * or local cancellation releases joiners.
      */
     public Object get(Object conn, Segment segment, ISeq args, Object key) throws Throwable {
+        return get(conn, segment, args, args, key);
+    }
+
+    public Object get(Object conn, Segment segment, ISeq args, Object argsKey, Object key) throws Throwable {
         // Join an existing local owner, or become the owner of all Redis retries.
         ConcurrentHashMap<Object, Load> loads = connMap(conn);
         Load prevLoad = loads.get(key);
@@ -330,7 +339,7 @@ public class Loader {
                                  ? s.abandonLoad(conn, key, newLoad)
                                  : s.abandonIndexedLoad(conn, keys, newLoad);
                 } else {
-                    completion = s.completeLoad(conn, keys, result, newLoad, writeExpiry);
+                    completion = s.completeLoad(conn, keys, result, newLoad, writeExpiry, segment, argsKey);
                 }
                 if (completion == LoaderSupport.COMPLETE_LOAD_STORED) {
                     newLoad.clearLoadMarker();

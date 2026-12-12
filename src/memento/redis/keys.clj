@@ -9,7 +9,7 @@
   (`0x00 0x3C`, i.e. `\\u0000<`) followed by a versioned payload:
 
       wire    = [0x00 0x3C] payload
-      payload = [0x01] [canonical(prefix)] [kind] ...
+      payload = [0x01] [equibytes(prefix)] [kind] ...
 
   Prefixing with `0x00 0x3C` lets standard Carmine `SCAN`, `KEYS`, `SMEMBERS`,
   and `HKEYS` replies decode our keys back as exact `byte[]` payloads (with the
@@ -17,53 +17,57 @@
   unchanged. Leading payload byte `0x01` is the format version and also ensures
   payloads never start with `\"NPY\"`, bypassing Carmine's legacy Nippy probe.
 
-  ### Canonical Field and Tail Encoding (`memento.redis.canonical`)
+  ### Canonical Field and Tail Encoding (`equibytes.core`)
 
-  Prefix components (`prefix`, `cache-name`, `segment-id`, `token`) use the
-  uncompressed, self-delimiting canonical encoding so values equal under
-  Clojure `=` produce identical bytes with no delimiter ambiguity.
+  Prefix components (`prefix`, `cache-name`, `segment-id`, `token`) use
+  Equibytes' uncompressed, strictly prefix-free canonical encoding so equivalent
+  Clojure values produce identical bytes with no delimiter ambiguity.
 
-  Variable tails (`args-key`, `secondary-id`) use the same canonical encoding
-  and automatically wrap tails exceeding 8 KB in LZ4 (`0x14`) when compression
-  shrinks them, without altering the uncompressed prefix that Redis `SCAN MATCH`
-  matches against.
+  Variable tails (`args-key`, `secondary-id`) are prefixed with a 1-byte mode
+  tag (`0x00` raw Equibytes, `0x01` LZ4-compressed Equibytes with a 4-byte
+  big-endian uncompressed length header). Tails exceeding 8 KB are automatically
+  LZ4-compressed when compression shrinks them, without altering the
+  uncompressed prefix that Redis `SCAN MATCH` matches against.
 
   ### Key Kinds
 
-  | Kind   | Key                              | Payload after `[0x00 0x3C]`                                                                        |
-  |--------|----------------------------------|----------------------------------------------------------------------------------------------------|
-  | `0x01` | `entry-key`                      | `[0x01] [canonical(space)] [0x01] [canonical(cache-name)] [canonical(segment-id)] [tail(args)]`    |
-  | `0x02` | `epoch-key`                      | `[0x01] [canonical(sec)]   [0x02]`                                                                 |
-  | `0x03` | `sec-id-epochs-key`              | `[0x01] [canonical(sec)]   [0x03]`                                                                 |
-  | `0x04` | `active-invalidation-records-key`| `[0x01] [canonical(sec)]   [0x04]`                                                                 |
-  | `0x05` | `active-invalidation-key`        | `[0x01] [canonical(sec)]   [0x05] [canonical(token)]`                                             |
-  | `0x06` | `sec-indexes-key`                | `[0x01] [canonical(sec)]   [0x06]`                                                                 |
-  | `0x07` | `sec-index-id-key`               | `[0x01] [canonical(sec)]   [0x07] [tail(sec-id)]`                                                  |
-  | `0x08` | `entry-sec-index-key`            | `[0x01] [canonical(sec)]   [0x08] [entry-key-payload-bytes]`                                       |
+  | Kind   | Key                              | Payload after `[0x00 0x3C]`                                                                          |
+  |--------|----------------------------------|------------------------------------------------------------------------------------------------------|
+  | `0x01` | `entry-key`                      | `[0x01] [equibytes(space)] [0x01] [equibytes(cache-name)] [equibytes(segment-id)] [tail(args)]`      |
+  | `0x02` | `epoch-key`                      | `[0x01] [equibytes(sec)]   [0x02]`                                                                   |
+  | `0x03` | `sec-id-epochs-key`              | `[0x01] [equibytes(sec)]   [0x03]`                                                                   |
+  | `0x04` | `active-invalidation-records-key`| `[0x01] [equibytes(sec)]   [0x04]`                                                                   |
+  | `0x05` | `active-invalidation-key`        | `[0x01] [equibytes(sec)]   [0x05] [equibytes(token)]`                                                |
+  | `0x06` | `sec-indexes-key`                | `[0x01] [equibytes(sec)]   [0x06]`                                                                   |
+  | `0x07` | `sec-index-id-key`               | `[0x01] [equibytes(sec)]   [0x07] [tail(sec-id)]`                                                    |
+  | `0x08` | `entry-sec-index-key`            | `[0x01] [equibytes(sec)]   [0x08] [entry-key-payload-bytes]`                                         |
 
   ### Wildcards (`SCAN MATCH`)
 
   Wildcard patterns escape Redis glob metacharacters (`*`, `?`, `[`, `\\`) across
-  the full wire prefix (including `0x00 0x3C`, version, length varints, and field
-  bytes) and append `*`:
+  the full wire prefix (including `0x00 0x3C`, version, and encoded field bytes)
+  and append `*`:
 
-  - `base-wildcard-keys`:   `glob([0x00 0x3C 0x01 canonical(space)])` and `glob([0x00 0x3C 0x01 canonical(sec)])`
-  - `cache-wildcard-key`:   `glob([0x00 0x3C 0x01 canonical(space) 0x01 canonical(cache-name)])`
-  - `segment-wildcard-key`: `glob([0x00 0x3C 0x01 canonical(space) 0x01 canonical(cache-name) canonical(segment-id)])`"
-  (:require [memento.redis.canonical :as canonical]
+  - `base-wildcard-keys`:   `glob([0x00 0x3C 0x01 equibytes(space)])` and `glob([0x00 0x3C 0x01 equibytes(sec)])`
+  - `cache-wildcard-key`:   `glob([0x00 0x3C 0x01 equibytes(space) 0x01 equibytes(cache-name)])`
+  - `segment-wildcard-key`: `glob([0x00 0x3C 0x01 equibytes(space) 0x01 equibytes(cache-name) equibytes(segment-id)])`"
+  (:require [equibytes.core :as eb]
             [taoensso.carmine :as car]
             [taoensso.carmine.protocol :as p])
-  (:import (java.io ByteArrayInputStream ByteArrayOutputStream)
+  (:import (io.airlift.compress.lz4 Lz4Compressor)
+           (java.io ByteArrayOutputStream)
            (java.nio ByteBuffer)
            (java.security MessageDigest)
            (java.util Arrays)
+           (java.util.function Supplier)
            (memento.base Segment)))
 
 (defn digest [dig-name o]
-  (let [algorithm (case dig-name
-                    :sha-256 "SHA-256"
-                    :sha1 "SHA-1")]
-    (.digest (MessageDigest/getInstance algorithm) (canonical/encode o))))
+  (let [md (MessageDigest/getInstance (case dig-name
+                                        :sha-256 "SHA-256"
+                                        :sha1 "SHA-1"))]
+    (eb/write-to md o)
+    (.digest md)))
 
 (def ^:private ^:const carmine-bin-b0 (int 0))
 (def ^:private ^:const carmine-bin-b1 (int 60)) ; '<'
@@ -79,6 +83,48 @@
 (def ^:private ^:const kind-sec-indexes (int 6))
 (def ^:private ^:const kind-sec-index-id (int 7))
 (def ^:private ^:const kind-entry-sec-index (int 8))
+
+(def ^:private ^:const tail-raw (int 0))
+(def ^:private ^:const tail-lz4 (int 1))
+(def ^:private ^:const lz4-threshold-bytes (int 8192))
+
+(def ^:private ^ThreadLocal tl-lz4-compressor
+  (ThreadLocal/withInitial
+    (reify Supplier
+      (get [_] (Lz4Compressor.)))))
+
+(defn finish-with-tail!
+  "Writes x canonically into out prefixed with a 1-byte tail mode tag (0x00 raw,
+  0x01 LZ4) and returns the complete byte[]. When the encoded tail exceeds 8 KB
+  and LZ4 compression (with a 4-byte big-endian uncompressed length header)
+  shrinks it, replaces only the tail with [0x01][len-be32][lz4-bytes] while
+  leaving any leading prefix bytes in out untouched."
+  ^bytes [^ByteArrayOutputStream out x]
+  (let [mode-pos (.size out)]
+    (.write out tail-raw)
+    (let [tail-start (.size out)]
+      (eb/write-to out x)
+      (let [full (.toByteArray out)
+            tail-len (- (alength full) tail-start)]
+        (if (> tail-len lz4-threshold-bytes)
+          (let [^Lz4Compressor compressor (.get tl-lz4-compressor)
+                max-len (.maxCompressedLength compressor tail-len)
+                comp-buf (byte-array (+ tail-start 4 max-len))
+                comp-len (.compress compressor full tail-start tail-len comp-buf (+ tail-start 4) max-len)]
+            (if (< (+ 4 comp-len) tail-len)
+              (do
+                (System/arraycopy full 0 comp-buf 0 mode-pos)
+                (aset comp-buf mode-pos (byte tail-lz4))
+                (aset comp-buf tail-start (unchecked-byte (unsigned-bit-shift-right tail-len 24)))
+                (aset comp-buf (+ tail-start 1) (unchecked-byte (unsigned-bit-shift-right tail-len 16)))
+                (aset comp-buf (+ tail-start 2) (unchecked-byte (unsigned-bit-shift-right tail-len 8)))
+                (aset comp-buf (+ tail-start 3) (unchecked-byte tail-len))
+                (let [total (+ tail-start 4 comp-len)]
+                  (if (== total (alength comp-buf))
+                    comp-buf
+                    (Arrays/copyOf comp-buf total))))
+              full))
+          full)))))
 
 (deftype ByteKey [^bytes wire ^int hash-code]
   Object
@@ -110,6 +156,14 @@
     (System/arraycopy payload 0 wire carmine-bin-header-len len)
     (->byte-key wire)))
 
+(defn normalize-key
+  "Converts a Carmine-decoded binary payload byte[] into a value-equal ByteKey,
+  leaving other key types unchanged."
+  [k]
+  (if (bytes? k)
+    (payload->byte-key k)
+    k))
+
 (defn- new-wire-out ^ByteArrayOutputStream [^long initial-capacity]
   (doto (ByteArrayOutputStream. (int initial-capacity))
     (.write carmine-bin-b0)
@@ -119,7 +173,7 @@
   ^bytes [prefix]
   (let [out (ByteArrayOutputStream. 32)]
     (.write out format-version)
-    (canonical/write! out prefix)
+    (eb/write-to out prefix)
     (.toByteArray out)))
 
 (defn- encode-prefix-kind-payload
@@ -134,15 +188,15 @@
   ^bytes [^bytes space-entry-prefix cname]
   (let [out (ByteArrayOutputStream. (+ (alength space-entry-prefix) 32))]
     (.write out space-entry-prefix 0 (alength space-entry-prefix))
-    (canonical/write! out cname)
+    (eb/write-to out cname)
     (.toByteArray out)))
 
 (defn- encode-segment-entry-prefix-payload
   ^bytes [^bytes space-entry-prefix cname seg-id]
   (let [out (ByteArrayOutputStream. (+ (alength space-entry-prefix) 64))]
     (.write out space-entry-prefix 0 (alength space-entry-prefix))
-    (canonical/write! out cname)
-    (canonical/write! out seg-id)
+    (eb/write-to out cname)
+    (eb/write-to out seg-id)
     (.toByteArray out)))
 
 (defn glob-wildcard
@@ -197,21 +251,6 @@
 
       :else false)))
 
-(defn- entry-fields-stream
-  ^ByteArrayInputStream [k ^long prefix-len]
-  (cond
-    (instance? ByteKey k)
-    (let [^bytes wire (.-wire ^ByteKey k)
-          off (+ carmine-bin-header-len prefix-len)]
-      (ByteArrayInputStream. wire off (- (alength wire) off)))
-
-    (bytes? k)
-    (let [^bytes ba k]
-      (ByteArrayInputStream. ba prefix-len (- (alength ba) prefix-len)))
-
-    :else
-    (throw (ex-info "Expected ByteKey or byte[] entry key" {:key k :type (type k)}))))
-
 (defn by-pattern
   "Returns a SCAN result sequence, partitioned to 1000 items per batch.
    Needs to be called inside car/wcar.
@@ -250,11 +289,6 @@
     Custom generators should encode equal argument sequences consistently.")
   (entry-key? [this cache-name k]
     "Returns true if key is a concrete cache entry key.")
-  (entry-segment-and-args [this k]
-    "Extracts a 2-element sequence [segment-id args-key] from a concrete entry key,
-    used as map keys by cache-level as-map.")
-  (entry-args-key [this k]
-    "Extracts args-key from a concrete entry key, used as map keys by segment-level as-map.")
   (epoch-key [this]
     "Key for the Redis secondary-invalidation epoch.")
   (sec-id-epochs-key [this]
@@ -276,7 +310,8 @@
 (defprotocol ^:private KeyPredicates
   (-cache-key-pred [this cache-name])
   (-segment-key-pred [this cache-name segment])
-  (-entry-key-pred [this cache-name]))
+  (-entry-key-pred [this cache-name])
+  (-segment-id [this segment]))
 
 (defn cache-key-pred
   "Returns a predicate testing whether a key belongs to cache-name, hoisting any
@@ -301,6 +336,15 @@
   (if (satisfies? KeyPredicates kg)
     (-entry-key-pred kg cache-name)
     #(entry-key? kg cache-name %)))
+
+(defn segment-id
+  "Returns the normalized segment ID for storage in entry metadata, matching
+  the key generator's anonymous-function strategy when supported."
+  [kg ^Segment segment]
+  (if (satisfies? KeyPredicates kg)
+    (-segment-id kg segment)
+    (let [id (.getId segment)]
+      (if (fn? id) (str id) id))))
 
 (defn default-keys-generator [memento-space-prefix
                               memento-secondary-index-prefix
@@ -339,36 +383,23 @@
       (entry-key [_ cache-name segment args-key]
         (let [^ByteArrayOutputStream out (new-wire-out (+ space-entry-prefix-len 64))]
           (.write out space-entry-prefix 0 space-entry-prefix-len)
-          (canonical/write! out cache-name)
-          (canonical/write! out (segment-id-fn (.getId ^Segment segment)))
-          (->byte-key (canonical/finish-with-tail! out args-key))))
+          (eb/write-to out cache-name)
+          (eb/write-to out (segment-id-fn (.getId ^Segment segment)))
+          (->byte-key (finish-with-tail! out args-key))))
       (entry-key? [_ cache-name k]
         (key-payload-has-prefix? k (encode-cache-entry-prefix-payload space-entry-prefix cache-name)))
-      (entry-segment-and-args [_ k]
-        (let [in (entry-fields-stream k space-entry-prefix-len)]
-          ;; skip cache-name
-          (canonical/read! in)
-          (let [seg-id (canonical/read! in)
-                args-key (canonical/read-tail! in)]
-            [seg-id args-key])))
-      (entry-args-key [_ k]
-        (let [in (entry-fields-stream k space-entry-prefix-len)]
-          ;; skip cache-name and segment-id
-          (canonical/read! in)
-          (canonical/read! in)
-          (canonical/read-tail! in)))
       (epoch-key [_] epoch-k)
       (sec-id-epochs-key [_] sec-id-epochs-k)
       (active-invalidation-records-key [_] active-records-k)
       (active-invalidation-key [_ token]
         (let [^ByteArrayOutputStream out (new-wire-out (+ (alength active-inv-prefix) 48))]
           (.write out active-inv-prefix 0 (alength active-inv-prefix))
-          (canonical/write! out token)
+          (eb/write-to out token)
           (->byte-key (.toByteArray out))))
       (sec-index-id-key [_ id]
         (let [^ByteArrayOutputStream out (new-wire-out (+ (alength sec-id-prefix) 48))]
           (.write out sec-id-prefix 0 (alength sec-id-prefix))
-          (->byte-key (canonical/finish-with-tail! out id))))
+          (->byte-key (finish-with-tail! out id))))
       (entry-sec-index-key [_ entry-key]
         (cond
           (instance? ByteKey entry-key)
@@ -389,7 +420,7 @@
           :else
           (let [^ByteArrayOutputStream out (new-wire-out (+ (alength entry-sec-prefix) 48))]
             (.write out entry-sec-prefix 0 (alength entry-sec-prefix))
-            (->byte-key (canonical/finish-with-tail! out entry-key)))))
+            (->byte-key (finish-with-tail! out entry-key)))))
       (sec-indexes-key [_] sec-indexes-k)
       (base-wildcard-keys [_] base-wildcards)
       KeyPredicates
@@ -402,4 +433,6 @@
           #(key-payload-has-prefix? % prefix)))
       (-entry-key-pred [_ cache-name]
         (let [^bytes prefix (encode-cache-entry-prefix-payload space-entry-prefix cache-name)]
-          #(key-payload-has-prefix? % prefix))))))
+          #(key-payload-has-prefix? % prefix)))
+      (-segment-id [_ segment]
+        (segment-id-fn (.getId ^Segment segment))))))

@@ -137,6 +137,41 @@
             {[0] :plain, [1] :indexed, [2] nil}]
            [(b/as-map cache) (as-map memod)]))))
 
+(deftest as-map-anon-key-strategies-and-unfreezable-args-test
+  (testing "anonymous functions normalize segment IDs according to keygen anon-key strategy"
+    (let [kg-empty (keys/default-keys-generator "ANON-E" "ANONS-E" :empty)
+          fn-str (fn [x] (inc x))
+          fn-empty (fn [] :zero)
+          f-str (memo fn-str inf)
+          f-empty (memo fn-empty (assoc inf mr/keygen kg-empty))]
+      (try
+        (is (= [2 :zero
+                {[(str fn-str) [1]] 2} {[1] 2}
+                {[nil nil] :zero} {nil :zero}]
+               [(f-str 1) (f-empty)
+                (b/as-map (active-cache f-str)) (as-map f-str)
+                (b/as-map (active-cache f-empty)) (as-map f-empty)]))
+        (finally
+          (mr/nuke!! {} kg-empty)))))
+  (testing "Equibytes-supported args that Nippy cannot freeze still cache cleanly and fall back in as-map"
+    (let [calls (atom 0)
+          tl (tagged-literal 'my/tag {:a 1})
+          f (memo (fn [x] (swap! calls inc) [:ok (str x)])
+                  {mc/id ::unfreezable-arg}
+                  (assoc inf mr/name ::unfreezable-cache))
+          cache (active-cache f)
+          expected-k ((-> cache :fns :key-fn) (.segment ^IMountPoint f) (list tl))]
+      (is (= {:first [:ok (str tl)]
+              :second [:ok (str tl)]
+              :calls 1
+              :as-map-fn {expected-k [:ok (str tl)]}
+              :as-map-cache {expected-k [:ok (str tl)]}}
+             {:first (f tl)
+              :second (f tl)
+              :calls @calls
+              :as-map-fn (as-map f)
+              :as-map-cache (b/as-map cache)})))))
+
 (deftest cache-clear-preserves-secondary-epoch-metadata-test
   (let [c (create inf)
         keygen (-> c :fns :keygen)
@@ -234,10 +269,6 @@
           (entry-key? [_ cname k]
             (let [[c _ a] (parse-entry k)]
               (and (= cname c) (some? a))))
-          (entry-segment-and-args [_ k]
-            (let [[_ s a] (parse-entry k)] [s a]))
-          (entry-args-key [_ k]
-            (nth (parse-entry k) 2))
           (epoch-key [_] (str prefix "str:epoch"))
           (sec-id-epochs-key [_] (str sec-prefix "t"))
           (active-invalidation-records-key [_] (str sec-prefix "a"))

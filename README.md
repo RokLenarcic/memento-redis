@@ -6,7 +6,7 @@ Redis-backed cache implementation for [Memento](https://github.com/roklenarcic/m
 
 - Shared caching across multiple JVMs with cross-process stampede protection
 - Distributed secondary-ID invalidation (`memo-clear-sec-id!` and `with-invalidation`)
-- Canonical Clojure `=` key encoding with automatic LZ4 compression for large keys and values
+- Canonical [Equibytes](https://github.com/RokLenarcic/equibytes) key encoding with automatic LZ4 compression for large key tails
 
 For Memento version compatibility and migration instructions, see the [Upgrade Guide](doc/upgrade.md). For wire formats, Lua scripts, and protocol details, see [Internals](doc/internals.md).
 
@@ -155,10 +155,10 @@ A single Redis database holds flat keys for potentially many caches and function
 
 ### Canonical Key Equality and Compression
 
-By default, Memento Redis encodes keys and secondary IDs using a canonical binary format that matches Clojure `=`:
+By default, Memento Redis encodes keys and secondary IDs using [Equibytes](https://github.com/RokLenarcic/equibytes):
 
-- Equal values produce identical Redis keys regardless of concrete collection or numeric type (for example, `(f 1)` and `(apply f (list 1))`, `(int 1)` and `(long 1)`, or maps/sets with different insertion orders). Metadata on arguments is ignored for key identity.
-- Values over 8 KB are compressed with LZ4 automatically by Carmine/Nippy, and entry argument or secondary-ID key tails over 8 KB are also LZ4-compressed automatically without breaking `as-map`, `memo-clear!`, `memo-clear-cache!`, or `mr/nuke!!`.
+- Equivalent values produce identical Redis keys regardless of concrete collection type, map/set insertion order, or numeric representation (for example, `(f 1)` and `(apply f (list 1))`, `(int 1)` / `(long 1)` / `1.0` / `1M`, `0.1` / `0.1M` / `1/10`, or maps/sets with different insertion orders). Exact rationals stay distinct from truncated floats (`1/3` ≠ `0.3333333333333333`). Metadata on arguments is ignored for key identity.
+- Entry argument and secondary-ID key tails over 8 KB are LZ4-compressed automatically when compression shrinks them, without breaking `as-map`, `memo-clear!`, `memo-clear-cache!`, or `mr/nuke!!`.
 
 ### Cache Name (`mr/name`)
 
@@ -199,7 +199,7 @@ Although keys over 8 KB are LZ4-compressed automatically, functions taking very 
 (m/memo #'render-document hashed-cache)
 ```
 
-`mr/sha1` and `mr/sha256` hash the canonical binary form of their input, so equal Clojure values still produce the same digest.
+`mr/sha1` and `mr/sha256` hash the Equibytes canonical binary form of their input, so equivalent Clojure values produce the same digest.
 
 ### Hit Detection and Return Transforms
 
