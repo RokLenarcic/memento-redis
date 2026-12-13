@@ -12,8 +12,10 @@ before cutover.
 - Requires Memento `3.1.104` or later.
 - **Equibytes canonical binary key and digest format:** Default Redis keys (`default-keys-generator`)
   and `memento.redis/sha1` / `memento.redis/sha256` now use [Equibytes](https://github.com/RokLenarcic/equibytes)
-  canonical encoding (value-based equivalence with transitive numeric `==`, where `1`, `1.0`, and `1M`
-  share a key), with automatic LZ4 compression on argument and secondary-ID tails over 8 KB.
+  canonical encoding (defaulting to `:value` transitive numeric `==`, where `1`, `1.0`, and `1M`
+  share a key; configurable via `:memento.redis/numbers` with `:value`, `:clojure`, or `:strict`,
+  and via optional Equibytes `opts` on `memento.redis/sha1` / `memento.redis/sha256`), with
+  automatic LZ4 compression on argument and secondary-ID tails over 8 KB.
   `as-map` recovers segment IDs and projected argument keys from optional trailing metadata in
   `EntryEnvelope` rather than deserializing Redis keys. Existing 3.0 keys and digest-based keys will
   not match 3.1 lookups or invalidations.

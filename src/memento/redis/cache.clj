@@ -96,9 +96,14 @@
 (defn conf-cache-name [conf]
   (:memento.redis/name conf ""))
 
+(def ^:private supported-anon-keys #{:stringify :empty})
+
 (def default-keygens
-  {:stringify (keys/default-keys-generator "M^" "MS^" :stringify)
-   :empty (keys/default-keys-generator "M^" "MS^" :empty)})
+  (into {}
+        (for [anon-key supported-anon-keys
+              numbers keys/numbers-policies]
+          [[anon-key numbers]
+           (keys/default-keys-generator "M^" "MS^" anon-key {:numbers numbers})])))
 
 (defn conf-conn [conf]
   (let [c (:memento.redis/conn conf)]
@@ -118,12 +123,19 @@
       (throw (ex-info "Wrong configuration key: Keygen value is not one of the supported types"
                       {:key :memento.redis/keygen
                        :val kg})))
-    (let [anon-key (:memento.redis/anon-key conf :stringify)]
-      (or (get default-keygens anon-key)
-          (throw (ex-info "Wrong configuration key: unknown anon-key strategy"
-                          {:key :memento.redis/anon-key
-                           :val anon-key
-                           :supported (set (keys default-keygens))}))))))
+    (let [anon-key (:memento.redis/anon-key conf :stringify)
+          numbers (:memento.redis/numbers conf :value)]
+      (when-not (contains? supported-anon-keys anon-key)
+        (throw (ex-info "Wrong configuration key: unknown anon-key strategy"
+                        {:key :memento.redis/anon-key
+                         :val anon-key
+                         :supported supported-anon-keys})))
+      (when-not (contains? keys/numbers-policies numbers)
+        (throw (ex-info "Wrong configuration key: unknown numbers policy"
+                        {:key :memento.redis/numbers
+                         :val numbers
+                         :supported keys/numbers-policies})))
+      (get default-keygens [anon-key numbers]))))
 
 (defn conf-args-key-fn [conf]
   (if-let [key-fn (mc/key-fn conf)]

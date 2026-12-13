@@ -160,6 +160,16 @@ By default, Memento Redis encodes keys and secondary IDs using [Equibytes](https
 - Equivalent values produce identical Redis keys regardless of concrete collection type, map/set insertion order, or numeric representation (for example, `(f 1)` and `(apply f (list 1))`, `(int 1)` / `(long 1)` / `1.0` / `1M`, `0.1` / `0.1M` / `1/10`, or maps/sets with different insertion orders). Exact rationals stay distinct from truncated floats (`1/3` ≠ `0.3333333333333333`). Metadata on arguments is ignored for key identity.
 - Entry argument and secondary-ID key tails over 8 KB are LZ4-compressed automatically when compression shrinks them, without breaking `as-map`, `memo-clear!`, `memo-clear-cache!`, or `mr/nuke!!`.
 
+### Numeric Equivalence Policy (`mr/numbers`)
+
+Set `mr/numbers` (`:memento.redis/numbers`) on a cache to control Equibytes' `:numbers` policy for cache names, segment IDs, arguments, and secondary IDs:
+
+- **`:value` (default):** Transitive numeric `==` across all finite numeric types via reduced rationals (`1`, `(int 1)`, `1N`, `1.0`, `1M`, and `1.00M` all match; `0.1`, `0.1M`, and `1/10` all match; `-0.0`, `0.0`, and `0` all match).
+- **`:clojure`:** Clojure `=` numeric categories (`1`, `(int 1)`, and `1N` match; `1.0` and `(float 1.0)` match with `-0.0` = `0.0`; `1.0M`, `1.00M`, and `1M` match; integers, floats, decimals, and ratios stay distinct from one another).
+- **`:strict`:** Concrete JVM numeric types and `BigDecimal` scale (`(int 1)` ≠ `1`, `1.0M` ≠ `1.00M`, `-0.0` ≠ `0.0`). Note that `as-map` returns a Clojure map keyed by Clojure `=`, so entries stored under distinct `:strict` keys that compare equal under Clojure `=` (such as `(int 1)` and `1`) share one map key in `as-map` even though they remain distinct in Redis.
+
+Each `mr/numbers` policy uses an isolated Redis keyspace and secondary-index domain, so caches with different policies do not collide and each invalidates secondary IDs according to its own numeric policy. `mr/numbers` applies to the default `KeysGenerator` and is unused when a custom `mr/keygen` is provided.
+
 ### Cache Name (`mr/name`)
 
 `mr/name` (`:memento.redis/name`) namespaces entry keys within Redis and defaults to `""`.
@@ -199,7 +209,15 @@ Although keys over 8 KB are LZ4-compressed automatically, functions taking very 
 (m/memo #'render-document hashed-cache)
 ```
 
-`mr/sha1` and `mr/sha256` hash the Equibytes canonical binary form of their input, so equivalent Clojure values produce the same digest.
+`mr/sha1` and `mr/sha256` hash the Equibytes canonical binary form of their input, so equivalent Clojure values produce the same digest. The 1-arg form always uses Equibytes' default `:value` numeric policy; pass an Equibytes options map (or pre-compiled `equibytes.core/options`) to the 2-arg form when matching a non-default `mr/numbers` policy:
+
+```clojure
+(def clojure-hashed-cache
+  {mc/type mr/cache
+   mr/conn {}
+   mr/numbers :clojure
+   mc/key-fn #(mr/sha256 % {:numbers :clojure})})
+```
 
 ### Hit Detection and Return Transforms
 

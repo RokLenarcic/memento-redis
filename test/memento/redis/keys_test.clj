@@ -314,3 +314,123 @@
                {:cache (mapv (keys/cache-key-pred custom-kg "c1") ["c1:a:1" "c2:a:1"])
                 :segment (mapv (keys/segment-key-pred custom-kg "c1" seg-a) ["c1:a:1" "c1:b:1"])
                 :entry (mapv (keys/entry-key-pred custom-kg "c1") ["c1:a:1" "c2:a:1"])}))))))
+
+(deftest numbers-policy-key-generation-and-isolation-test
+  (let [kg-val (keys/default-keys-generator "NUM-TEST" "NUMS-TEST" :stringify {:numbers :value})
+        kg-clj (keys/default-keys-generator "NUM-TEST" "NUMS-TEST" :stringify {:numbers :clojure})
+        kg-str (keys/default-keys-generator "NUM-TEST" "NUMS-TEST" :stringify {:numbers :strict})
+        seg-1 (Segment. identity identity [:seg 1] {})
+        seg-1-int (Segment. identity identity [:seg (int 1)] {})
+        seg-1-dbl (Segment. identity identity [:seg 1.0] {})]
+    (try
+      (testing "default-keys-generator validates opts map and :numbers values"
+        (are [bad-opts]
+          (thrown-with-msg? clojure.lang.ExceptionInfo #"Wrong configuration key"
+                            (keys/default-keys-generator "NUM-TEST" "NUMS-TEST" :stringify bad-opts))
+          :clojure
+          {:unknown true}
+          {:numbers :unknown}
+          {:numbers nil}))
+      (testing "wire headers distinguish policies and keep :value compatible with 3-arg default"
+        (let [kg-default (keys/default-keys-generator "NUM-TEST" "NUMS-TEST" :stringify)
+              k-def (keys/entry-key kg-default "c" seg-1 [1])
+              k-val (keys/entry-key kg-val "c" seg-1 [1])
+              k-clj (keys/entry-key kg-clj "c" seg-1 [1])
+              k-str (keys/entry-key kg-str "c" seg-1 [1])]
+          (is (= {:default-equals-value? true
+                  :headers [[0 60 0x01] [0 60 0x11] [0 60 0x21]]
+                  :distinct-entries 3
+                  :distinct-sec-indexes 3
+                  :distinct-epochs 3}
+                 {:default-equals-value? (= k-def k-val)
+                  :headers (mapv #(vec (take 3 (p/byte-str %))) [k-val k-clj k-str])
+                  :distinct-entries (count (set [k-val k-clj k-str]))
+                  :distinct-sec-indexes (count (set (map keys/sec-indexes-key [kg-val kg-clj kg-str])))
+                  :distinct-epochs (count (set (map keys/epoch-key [kg-val kg-clj kg-str])))}))))
+      (testing ":clojure groups integer, float, decimal, and ratio categories separately"
+        (are [a b] (= (keys/entry-key kg-clj [:c 1] seg-1 [a])
+                      (keys/entry-key kg-clj [:c (int 1)] seg-1-int [b]))
+          1 (int 1)
+          1 1N
+          1.0 (float 1.0)
+          -0.0 0.0
+          1.0M 1.00M
+          1M 1.00M)
+        (are [a b] (not= (keys/entry-key kg-clj "c" seg-1 [a])
+                         (keys/entry-key kg-clj "c" seg-1 [b]))
+          1 1.0
+          1 1M
+          1.0 1M
+          0.1 0.1M
+          0.1 1/10
+          0.1M 1/10)
+        (is (= {:seg-int-matches? true
+                :seg-dbl-distinct? true
+                :sec-id-int-matches? true
+                :sec-id-dbl-distinct? true}
+               {:seg-int-matches? (= (keys/entry-key kg-clj "c" seg-1 [1])
+                                     (keys/entry-key kg-clj "c" seg-1-int [1]))
+                :seg-dbl-distinct? (not= (keys/entry-key kg-clj "c" seg-1 [1])
+                                         (keys/entry-key kg-clj "c" seg-1-dbl [1]))
+                :sec-id-int-matches? (= (keys/sec-index-id-key kg-clj [:u 1])
+                                        (keys/sec-index-id-key kg-clj [:u (int 1)]))
+                :sec-id-dbl-distinct? (not= (keys/sec-index-id-key kg-clj [:u 1])
+                                            (keys/sec-index-id-key kg-clj [:u 1.0]))})))
+      (testing ":strict separates concrete JVM numeric types, BigDecimal scales, and -0.0"
+        (are [a b] (not= (keys/entry-key kg-str "c" seg-1 [a])
+                         (keys/entry-key kg-str "c" seg-1 [b]))
+          (int 1) (long 1)
+          1 1N
+          1 1.0
+          1.0 (float 1.0)
+          1.0M 1.00M
+          -0.0 0.0)
+        (is (= {:seg-int-distinct? true
+                :sec-id-int-distinct? true
+                :sec-id-scale-distinct? true}
+               {:seg-int-distinct? (not= (keys/entry-key kg-str "c" seg-1 [1])
+                                         (keys/entry-key kg-str "c" seg-1-int [1]))
+                :sec-id-int-distinct? (not= (keys/sec-index-id-key kg-str [:u 1])
+                                            (keys/sec-index-id-key kg-str [:u (int 1)]))
+                :sec-id-scale-distinct? (not= (keys/sec-index-id-key kg-str [:u 1.0M])
+                                              (keys/sec-index-id-key kg-str [:u 1.00M]))})))
+      (testing "Redis wildcards and predicates stay completely isolated across policies"
+        (let [k-val (keys/entry-key kg-val "c" seg-1 [1])
+              k-clj (keys/entry-key kg-clj "c" seg-1 [1])
+              k-str (keys/entry-key kg-str "c" seg-1 [1])]
+          (car/wcar {}
+            (car/set k-val 1)
+            (car/set k-clj 1)
+            (car/set k-str 1))
+          (is (= {:scan-val #{k-val}
+                  :scan-clj #{k-clj}
+                  :scan-str #{k-str}
+                  :preds [[true false false]
+                          [false true false]
+                          [false false true]]}
+                 {:scan-val (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg-val "c"))))
+                  :scan-clj (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg-clj "c"))))
+                  :scan-str (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg-str "c"))))
+                  :preds (mapv (fn [kg] (mapv #(keys/cache-key? kg "c" %) [k-val k-clj k-str]))
+                               [kg-val kg-clj kg-str])}))))
+      (testing "LZ4 tail compression uses the configured :numbers policy"
+        (let [big-int (vec (repeat 4000 1))
+              big-dbl (vec (repeat 4000 1.0))
+              opts-clj (eb/options {:numbers :clojure})
+              out-int (ByteArrayOutputStream.)
+              out-dbl (ByteArrayOutputStream.)
+              res-int (keys/finish-with-tail! out-int big-int opts-clj)
+              res-dbl (keys/finish-with-tail! out-dbl big-dbl opts-clj)
+              len-dbl (.getInt (ByteBuffer/wrap res-dbl 1 4))
+              decompressed (byte-array len-dbl)
+              _ (.decompress (Lz4Decompressor.) res-dbl 5 (- (alength res-dbl) 5) decompressed 0 len-dbl)]
+          (is (= {:compressed? [true true]
+                  :distinct-under-clojure? true
+                  :decompressed-matches-clojure? true}
+                 {:compressed? [(= 1 (aget res-int 0)) (= 1 (aget res-dbl 0))]
+                  :distinct-under-clojure? (not (Arrays/equals res-int res-dbl))
+                  :decompressed-matches-clojure? (Arrays/equals (eb/serialize big-dbl opts-clj) decompressed)}))))
+      (finally
+        (mr/nuke!! {} kg-val)
+        (mr/nuke!! {} kg-clj)
+        (mr/nuke!! {} kg-str)))))

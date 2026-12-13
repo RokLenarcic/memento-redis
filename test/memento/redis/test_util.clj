@@ -1,7 +1,8 @@
 (ns memento.redis.test-util
   (:require [memento.base :as b]
             [taoensso.carmine :as car]
-            [memento.redis.cache]
+            [memento.config :as mc]
+            [memento.redis :as mr]
             [memento.redis.poll.daemon :as daemon]
             [memento.redis.keys :as keys]
             [memento.redis.loader :as loader]
@@ -26,6 +27,12 @@
     prefix
     "MMRS-TEST"
     :stringify))
+
+(def cache-conf
+  {mc/type mr/cache mr/conn {} mr/keygen test-keygen mc/ttl [60 :s]})
+
+(defn with-sec-ids [value ids]
+  (reduce core/with-sec-id value ids))
 
 (defn test-key
   "An entry key in test keyspace."

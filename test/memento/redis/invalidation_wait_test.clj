@@ -4,6 +4,7 @@
             [memento.redis.loader :as loader]
             [memento.redis.sec-index :as sec-index]
             [memento.redis.test-util :as util]
+            [memento.redis.worker-test-support :refer [eventually!]]
             [taoensso.carmine :as car]
             [taoensso.carmine.protocol :as protocol])
   (:import (java.util.concurrent ConcurrentHashMap)
@@ -12,13 +13,7 @@
 (use-fixtures :each util/fixture-wipe)
 
 (defn- await-registration! [^Load load wait]
-  (let [start (System/nanoTime)]
-    (loop []
-      (when-not (identical? wait (.getMaintenanceWait load))
-        (when (>= (unchecked-subtract (System/nanoTime) start) 3000000000)
-          (throw (ex-info "Invalidation wait was not registered" {})))
-        (Thread/sleep 1)
-        (recur)))))
+  (eventually! "Invalidation wait was not registered" #(identical? wait (.getMaintenanceWait load))))
 
 (defn- start-wait!
   ([loads workers k record ids]
@@ -45,6 +40,12 @@
     (.complete wait nil))
   (doseq [{:keys [worker]} @workers]
     (is (not= ::timeout (deref worker 3000 ::timeout)) "wait worker joined")))
+
+(defn- wait-outcomes [waits]
+  (mapv #(deref (:worker %) 3000 ::timeout) waits))
+
+(defn- finished-waits [waits]
+  (mapv #(realized? (:worker %)) waits))
 
 (deftest deduplicates-record-bytes-and-ids-per-domain-test
   (let [loads (ConcurrentHashMap.)
@@ -106,17 +107,14 @@
           ;; A staged result makes an accidental release observable through getNow.
           (.deliver (.getPromise load) :not-released))
         (loader/maintain-invalidation-waits {} loads)
-        (is (= :ready (deref (:worker unrelated) 3000 ::timeout)))
-         (doseq [{:keys [worker]} [record-wait-1 record-wait-2 overlap only-b]]
-            (is (not (realized? worker)) "wait remains active"))
+        (is (= [[:ready] [false false false false]]
+               [(wait-outcomes [unrelated]) (finished-waits [record-wait-1 record-wait-2 overlap only-b])]))
 
         (car/wcar {} (car/del record-1))
         (loader/maintain-invalidation-waits {} loads)
-        (doseq [entry [record-wait-1 only-b]]
-          (is (= :ready (deref (:worker entry) 3000 ::timeout))))
-         (doseq [{:keys [worker]} [record-wait-2 overlap]]
-            (is (not (realized? worker)) "overlap remains active"))
-        (is (= #{record-2} (util/key-set (car/wcar {} (car/smembers active-key)))))
+        (is (= [[:ready :ready] [false false] #{record-2}]
+               [(wait-outcomes [record-wait-1 only-b]) (finished-waits [record-wait-2 overlap])
+                (util/key-set (car/wcar {} (car/smembers active-key)))]))
 
         ;; Expire at a past timestamp, rather than racing a short wall-clock lease.
         (is (= 1 (car/wcar {} (car/pexpireat record-2 1))))
@@ -164,75 +162,84 @@
               (is (= :ready (deref worker 3000 ::timeout)))))
           (finally (join-waits! workers)))))))
 
+(defn- with-paused-invalidation-poll [loads run-scenario]
+  (let [observed (promise)
+        release (promise)]
+    ;; Only the first Redis observation is held open; tests replace the wait within that window.
+    (with-redefs [loader/invalidation-statuses
+                  (fn [& _]
+                    (deliver observed true)
+                    (when (= ::timeout (deref release 5000 ::timeout))
+                      (throw (ex-info "Maintenance gate timed out" {})))
+                    [0])]
+      (let [maintenance (future (loader/maintain-invalidation-waits {} loads))]
+        (try
+          (is (= true (deref observed 3000 ::timeout)))
+          (run-scenario (fn []
+                          (deliver release true)
+                          (deref maintenance 3000 ::timeout)))
+          (finally
+            (deliver release true)
+            (is (not= ::timeout (deref maintenance 3000 ::timeout)))))))))
+
 (deftest stale-observation-does-not-signal-replaced-load-test
   (let [loads (ConcurrentHashMap.)
-        workers (atom [])
-        observed (promise)
-        release (promise)
-        maintenance (atom nil)]
+        workers (atom [])]
     (try
       (let [old (start-wait! loads workers :same-key nil [:a])]
-        (with-redefs [loader/invalidation-statuses
-                      (fn [& _]
-                        (deliver observed true)
-                        (when (= ::timeout (deref release 5000 ::timeout))
-                          (throw (ex-info "Maintenance gate timed out" {})))
-                        [0])]
-          (reset! maintenance (future (loader/maintain-invalidation-waits {} loads)))
-          (is (= true (deref observed 3000 ::timeout)))
-          (let [replacement (start-wait! loads workers :same-key nil [:a])]
-            (deliver release true)
-            (is (nil? (deref @maintenance 3000 ::timeout)))
-            (is (identical? (:load replacement) (.get loads :same-key)))
-             (doseq [{:keys [worker]} [old replacement]]
-                (is (not (realized? worker)) "stale observation signals neither wait"))
-            (loader/maintain-invalidation-waits {} loads)
-            (is (= :ready (deref (:worker replacement) 3000 ::timeout)))
-            (is (not (realized? (:worker old))) "detached wait remains unsignaled"))))
-      (finally
-        (deliver release true)
-        (try
-          (when-let [job @maintenance]
-            (is (not= ::timeout (deref job 3000 ::timeout))))
-          (finally (join-waits! workers)))))))
+        (with-paused-invalidation-poll loads
+          (fn [finish-poll!]
+            (let [replacement (start-wait! loads workers :same-key nil [:a])]
+              (is (= [nil true [false false]]
+                     [(finish-poll!) (identical? (:load replacement) (.get loads :same-key))
+                      (mapv #(realized? (:worker %)) [old replacement])]))
+              (loader/maintain-invalidation-waits {} loads)
+              (is (= [:ready false]
+                     [(deref (:worker replacement) 3000 ::timeout)
+                      (realized? (:worker old))]))))))
+      (finally (join-waits! workers)))))
 
-(deftest polling-failure-fans-out-without-poisoning-other-domains-test
-  (doseq [mode [:exception :incomplete-response]]
-    (testing (name mode)
-      (let [loads (ConcurrentHashMap.)
-            workers (atom [])
-            failure (ex-info "Redis polling failed" {})
-            calls (atom [])
-            other-domain (keys/default-keys-generator "MMR-TEST-other" "MMRS-TEST-other" :stringify)
-            active-key (keys/active-invalidation-records-key util/test-keygen)]
-        (try
-          (let [record (protocol/byte-str (keys/active-invalidation-key util/test-keygen :failure))
-                bad-record (start-wait! loads workers :bad-record record [])
-                bad-ids (start-wait! loads workers :bad-ids nil [:a])
-                good (start-wait! loads workers :good nil [:a] other-domain)]
-            (with-redefs [loader/invalidation-statuses
-                          (fn [_ domain _ _]
-                            (swap! calls conj domain)
-                            (if (= domain active-key)
-                              (case mode
-                                :exception (throw failure)
-                                :incomplete-response [])
-                              [0]))]
-              (loader/maintain-invalidation-waits {} loads))
-            (is (= {active-key 1 (keys/active-invalidation-records-key other-domain) 1}
-                   (frequencies @calls)))
-            (let [record-result (deref (:worker bad-record) 3000 ::timeout)
-                  ids-result (deref (:worker bad-ids) 3000 ::timeout)]
-              (is (instance? Throwable record-result))
-              (is (identical? record-result ids-result) "all waits in the failed domain get the same failure")
-              (case mode
-                :exception (is (identical? failure record-result))
-                :incomplete-response
-                (is (= "Incomplete invalidation status response"
-                       (when (instance? Throwable record-result) (ex-message record-result))))))
-            (is (= :ready (deref (:worker good) 3000 ::timeout)))
-            (is (= 3 (.size loads))))
-          (finally (join-waits! workers)))))))
+(defn- observe-polling-failure [bad-response]
+  (let [loads (ConcurrentHashMap.)
+        workers (atom [])
+        calls (atom [])
+        kg util/test-keygen
+        other (keys/default-keys-generator "MMR-TEST-other" "MMRS-TEST-other" :stringify)
+        active-key (keys/active-invalidation-records-key kg)
+        other-key (keys/active-invalidation-records-key other)
+        record (protocol/byte-str (keys/active-invalidation-key kg :failure))]
+    (try
+      (let [bad-record (start-wait! loads workers :bad-record record [])
+            bad-ids (start-wait! loads workers :bad-ids nil [:a])
+            good (start-wait! loads workers :good nil [:a] other)]
+        (with-redefs [loader/invalidation-statuses
+                      (fn [_ domain _ _]
+                        (swap! calls conj domain)
+                        (if (= domain active-key) (bad-response) [0]))]
+          (loader/maintain-invalidation-waits {} loads))
+        (let [record-result (deref (:worker bad-record) 3000 ::timeout)
+              ids-result (deref (:worker bad-ids) 3000 ::timeout)
+              calls-by-domain (frequencies @calls)]
+          {:failed-domain-calls (get calls-by-domain active-key 0)
+           :healthy-domain-calls (get calls-by-domain other-key 0)
+           :tracked-loads (.size loads)
+           :same-failure? (identical? record-result ids-result)
+           :record-outcome record-result
+           :healthy-outcome (deref (:worker good) 3000 ::timeout)}))
+      (finally (join-waits! workers)))))
+
+(deftest transport-failure-reaches-only-waits-in-the-failed-domain-test
+  (let [failure (ex-info "Redis polling failed" {})]
+    (is (= {:failed-domain-calls 1 :healthy-domain-calls 1 :tracked-loads 3
+            :same-failure? true :record-outcome failure :healthy-outcome :ready}
+           (observe-polling-failure #(throw failure))))))
+
+(deftest incomplete-poll-reaches-only-waits-in-the-failed-domain-test
+  (let [{:keys [record-outcome] :as outcome} (observe-polling-failure (constantly []))]
+    (is (= {:failed-domain-calls 1 :healthy-domain-calls 1 :tracked-loads 3
+            :same-failure? true :record-outcome "Incomplete invalidation status response"
+            :healthy-outcome :ready}
+           (assoc outcome :record-outcome (some-> record-outcome ex-message))))))
 
 (deftest invalidated-load-skips-wait-and-clears-registration-test
   (let [load (Load. util/test-keygen)
@@ -284,46 +291,29 @@
 
 (deftest stale-observation-does-not-signal-new-wait-on-same-load-test
   (let [loads (ConcurrentHashMap.)
-        workers (atom [])
-        observed (promise)
-        release (promise)
-        maintenance (atom nil)]
+        workers (atom [])]
     (try
-       (let [{:keys [^Load load ^MaintenanceWait wait worker]}
+      (let [{:keys [^Load load ^MaintenanceWait$SecondaryIds wait worker]}
             (start-wait! loads workers :same-key nil [:a])]
-        (with-redefs [loader/invalidation-statuses
-                      (fn [& _]
-                        (deliver observed true)
-                        (when (= ::timeout (deref release 5000 ::timeout))
-                          (throw (ex-info "Maintenance gate timed out" {})))
-                        [0])]
-          (reset! maintenance (future (loader/maintain-invalidation-waits {} loads)))
-          (is (= true (deref observed 3000 ::timeout)))
-          (.complete wait nil)
-          (is (= :ready (deref worker 3000 ::timeout)))
-          ;; Finish the first await before the same owner starts another one.
-            (let [replacement (MaintenanceWait$SecondaryIds. (.getKeys ^MaintenanceWait$SecondaryIds wait))
-                replacement-worker (future
-                                     (try
+        (with-paused-invalidation-poll loads
+          (fn [finish-poll!]
+            (.complete wait nil)
+            (is (= :ready (deref worker 3000 ::timeout)))
+            (let [replacement (MaintenanceWait$SecondaryIds. (.getKeys wait))
+                  replacement-worker (future
+                                       (try
                                          (.awaitMaintenance load replacement :same-key)
-                                       :ready
-                                       (catch Throwable failure failure)))]
-            (swap! workers conj {:load load :wait replacement :worker replacement-worker})
-            (await-registration! load replacement)
-            (deliver release true)
-            (is (nil? (deref @maintenance 3000 ::timeout)))
-            (is (identical? load (.get loads :same-key)))
-             (is (identical? replacement (.getMaintenanceWait load)))
-             (is (not (realized? replacement-worker)) "stale observation leaves replacement waiting")
-            (loader/maintain-invalidation-waits {} loads)
-            (is (= :ready (deref replacement-worker 3000 ::timeout)))
-             (is (nil? (.getMaintenanceWait load))))))
-      (finally
-        (deliver release true)
-        (try
-          (when-let [job @maintenance]
-            (is (not= ::timeout (deref job 3000 ::timeout))))
-          (finally (join-waits! workers)))))))
+                                         :ready
+                                         (catch Throwable failure failure)))]
+              (swap! workers conj {:load load :wait replacement :worker replacement-worker})
+              (await-registration! load replacement)
+              (is (= [nil true true false]
+                     [(finish-poll!) (identical? load (.get loads :same-key))
+                      (identical? replacement (.getMaintenanceWait load)) (realized? replacement-worker)]))
+              (loader/maintain-invalidation-waits {} loads)
+              (is (= [:ready nil]
+                     [(deref replacement-worker 3000 ::timeout) (.getMaintenanceWait load)]))))))
+      (finally (join-waits! workers)))))
 
 (deftest first-completion-wins-test
   (let [failure (ex-info "first failure" {})
@@ -338,81 +328,78 @@
                            (.await wait :completed)
                           (catch Throwable result result))))))))
 
-(deftest invalidation-statuses-adaptive-and-batching-test
+(deftest invalidation-statuses-reports-record-presence-test
   (let [kg util/test-keygen
         active-key (keys/active-invalidation-records-key kg)
         id-key #(keys/sec-index-id-key kg %)
-        rec-key #(keys/active-invalidation-key kg %)]
-    (testing "record batching: all-active, all-cleared, and mixed binary split"
-      (let [records (mapv #(rec-key (str "r-" %)) (range 10))
-            raw-records (mapv protocol/byte-str records)]
-        ;; All cleared
-        (is (= (vec (repeat 10 0))
-               (loader/invalidation-statuses {} active-key raw-records [])))
-        ;; All active
-        (car/wcar {}
-          (doseq [r records]
-            (car/hset r (id-key :x) 1)))
-        (is (= (vec (repeat 10 1))
-               (loader/invalidation-statuses {} active-key raw-records [])))
-        ;; Mixed (even active, odd deleted)
-        (car/wcar {}
-          (doseq [i (range 1 10 2)]
-            (car/del (nth records i))))
-        (is (= [1 0 1 0 1 0 1 0 1 0]
-               (loader/invalidation-statuses {} active-key raw-records [])))))
-    (testing "adaptive HKEYS vs HEXISTS/batched HMGET, listpack threshold, duplicates, and expired pruning"
-      (util/wipe)
-      (let [big-rec (rec-key "big")
-            listpack-rec (rec-key "listpack")
-            small-rec (rec-key "small")
-            expired-rec (rec-key "expired")
-            big-ids (mapv #(id-key [:big %]) (range 550))
-            listpack-ids (mapv #(id-key [:lp %]) (range 200))
-            small-id (id-key :small)]
-        ;; Empty active records fast path
-        (is (= [0 0] (loader/invalidation-statuses {} active-key [] [(first big-ids) small-id])))
-        (car/wcar {}
-          (car/sadd active-key big-rec listpack-rec small-rec expired-rec)
-          (doseq [chunk (partition-all 500 big-ids)]
-            (apply car/hset big-rec (interleave chunk (repeat 1))))
-          (apply car/hset listpack-rec (interleave listpack-ids (repeat 1)))
-          (car/hset small-rec small-id 1))
-        ;; Single watched ID miss prunes expired record via remaining_count == 1 path
-        (is (= {:flags [0]
-                :active-records #{big-rec listpack-rec small-rec}}
-               {:flags (loader/invalidation-statuses {} active-key [] [(id-key :missing)])
-                :active-records (util/key-set (car/wcar {} (car/smembers active-key)))}))
-        (car/wcar {} (car/sadd active-key expired-rec))
-        ;; Single watched ID hit, duplicate watched IDs, and 2-ID HMGET
-        (are [watched expected] (= expected (loader/invalidation-statuses {} active-key [] watched))
-          [(peek big-ids)] [1]
-          [(first big-ids) (id-key :missing)] [1 0]
-          [(first big-ids) small-id (first big-ids) (id-key :missing)] [1 1 1 0])
-        ;; 25 watched IDs (>16 listpack probe limit): HKEYS on listpack-rec (200) and small-rec (1),
-        ;; HMGET on big-rec (550), plus duplicate watched ID and expired-rec pruning
-        (let [watched (into [(id-key :missing) small-id (peek listpack-ids) (peek big-ids) small-id]
-                            (map #(id-key [:miss %]) (range 20)))
-              flags (loader/invalidation-statuses {} active-key [] watched)]
-          (is (= {:prefix [0 1 1 1 1]
-                  :rest-all-zero? true
-                  :active-records #{big-rec listpack-rec small-rec}}
-                 {:prefix (subvec flags 0 5)
-                  :rest-all-zero? (every? zero? (subvec flags 5))
-                  :active-records (util/key-set (car/wcar {} (car/smembers active-key)))})))
-        ;; 600 watched IDs vs 550-ID + 200-ID + 1-ID records -> HKEYS path for all
-        (let [watched (into [(id-key :missing) small-id] (map #(id-key [:big %]) (range 598)))
-              flags (loader/invalidation-statuses {} active-key [] watched)]
-          (is (= {:missing 0
-                  :small 1
-                  :first-big 1
-                  :last-big 1
-                  :past-big 0}
-                 {:missing (nth flags 0)
-                  :small (nth flags 1)
-                  :first-big (nth flags 2)
-                  :last-big (nth flags 551)
-                  :past-big (nth flags 552)})))))))
+        records (mapv #(keys/active-invalidation-key kg (str "r-" %)) (range 10))
+        raw-records (mapv protocol/byte-str records)]
+    (is (= [0 0 0 0 0 0 0 0 0 0]
+           (loader/invalidation-statuses {} active-key raw-records [])))
+    (car/wcar {}
+      (doseq [r records] (car/hset r (id-key :x) 1)))
+    (is (= [1 1 1 1 1 1 1 1 1 1]
+           (loader/invalidation-statuses {} active-key raw-records [])))
+    (car/wcar {}
+      (doseq [i (range 1 10 2)] (car/del (nth records i))))
+    (is (= [1 0 1 0 1 0 1 0 1 0]
+           (loader/invalidation-statuses {} active-key raw-records [])))))
+
+(deftest invalidation-statuses-matches-ids-and-prunes-expired-records-test
+  (let [kg util/test-keygen
+        active-key (keys/active-invalidation-records-key kg)
+        id-key #(keys/sec-index-id-key kg %)
+        rec-key #(keys/active-invalidation-key kg %)
+        big-rec (rec-key "big")
+        listpack-rec (rec-key "listpack")
+        small-rec (rec-key "small")
+        expired-rec (rec-key "expired")
+        big-ids (mapv #(id-key [:big %]) (range 550))
+        listpack-ids (mapv #(id-key [:lp %]) (range 200))
+        small-id (id-key :small)]
+    ;; Empty active records fast path
+    (is (= [0 0] (loader/invalidation-statuses {} active-key [] [(first big-ids) small-id])))
+    (car/wcar {}
+      (car/sadd active-key big-rec listpack-rec small-rec expired-rec)
+      (doseq [chunk (partition-all 500 big-ids)]
+        (apply car/hset big-rec (interleave chunk (repeat 1))))
+      (apply car/hset listpack-rec (interleave listpack-ids (repeat 1)))
+      (car/hset small-rec small-id 1))
+    ;; Single watched ID miss prunes expired record via remaining_count == 1 path
+    (is (= {:flags [0]
+            :active-records #{big-rec listpack-rec small-rec}}
+           {:flags (loader/invalidation-statuses {} active-key [] [(id-key :missing)])
+            :active-records (util/key-set (car/wcar {} (car/smembers active-key)))}))
+    (car/wcar {} (car/sadd active-key expired-rec))
+    ;; Single watched ID hit, duplicate watched IDs, and 2-ID HMGET
+    (are [watched expected] (= expected (loader/invalidation-statuses {} active-key [] watched))
+      [(peek big-ids)] [1]
+      [(first big-ids) (id-key :missing)] [1 0]
+      [(first big-ids) small-id (first big-ids) (id-key :missing)] [1 1 1 0])
+    ;; 25 watched IDs (>16 listpack probe limit): HKEYS on listpack-rec (200) and small-rec (1),
+    ;; HMGET on big-rec (550), plus duplicate watched ID and expired-rec pruning
+    (let [watched (into [(id-key :missing) small-id (peek listpack-ids) (peek big-ids) small-id]
+                        (map #(id-key [:miss %]) (range 20)))
+          flags (loader/invalidation-statuses {} active-key [] watched)]
+      (is (= {:prefix [0 1 1 1 1]
+              :rest-all-zero? true
+              :active-records #{big-rec listpack-rec small-rec}}
+             {:prefix (subvec flags 0 5)
+              :rest-all-zero? (every? zero? (subvec flags 5))
+              :active-records (util/key-set (car/wcar {} (car/smembers active-key)))})))
+    ;; 600 watched IDs vs 550-ID + 200-ID + 1-ID records -> HKEYS path for all
+    (let [watched (into [(id-key :missing) small-id] (map #(id-key [:big %]) (range 598)))
+          flags (loader/invalidation-statuses {} active-key [] watched)]
+      (is (= {:missing 0
+              :small 1
+              :first-big 1
+              :last-big 1
+              :past-big 0}
+             {:missing (nth flags 0)
+              :small (nth flags 1)
+              :first-big (nth flags 2)
+              :last-big (nth flags 551)
+              :past-big (nth flags 552)})))))
 
 (deftest invalidation-statuses-preserves-order-across-record-and-id-batches-test
   (let [kg util/test-keygen

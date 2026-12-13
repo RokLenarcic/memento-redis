@@ -16,39 +16,39 @@ See `memento.redis.keys` for the implementation.
 
 ### Default Wire Framing (Format Version 1)
 
-All keys produced by `default-keys-generator` are wrapped in `ByteKey` (a value-equal wrapper over `byte[]` implementing Carmine's `IByteStr`). Every wire key begins with Carmine's 2-byte raw-binary marker (`0x00 0x3C`, i.e. `\u0000<`) followed by version byte `0x01`:
+All keys produced by `default-keys-generator` are wrapped in `ByteKey` (a value-equal wrapper over `byte[]` implementing Carmine's `IByteStr`). Every wire key begins with Carmine's 2-byte raw-binary marker (`0x00 0x3C`, i.e. `\u0000<`) followed by a 1-byte format/policy header:
 
 ```text
 wire    = [0x00 0x3C] payload
-payload = [0x01] [equibytes(prefix)] [kind] ...
+payload = [header] [equibytes(prefix)] [kind] ...
 ```
 
 - Leading `0x00 0x3C` makes Carmine decode `SCAN`, `KEYS`, `SMEMBERS`, and `HKEYS` replies back as exact `byte[]` payloads (with the 2-byte marker stripped) while leaving custom `String`-based `KeysGenerator` implementations unaffected.
-- Leading payload byte `0x01` versions the key layout and guarantees payloads never start with `"NPY"`, avoiding Carmine's legacy Nippy header probe.
+- Leading payload byte `header` encodes the format version (`0x01`) in the low nibble and the Equibytes `:numbers` policy in the high nibble: `0x01` (`:value`, default), `0x11` (`:clojure`), and `0x21` (`:strict`). This separates entry keyspaces and secondary-index domains across `:numbers` policies and guarantees payloads never start with `"NPY"`, avoiding Carmine's legacy Nippy header probe.
 
 ### Equibytes Encoding and LZ4 Tails
 
 Key components are encoded with [Equibytes](https://github.com/RokLenarcic/equibytes) (`equibytes.core/write-to`), which produces a compact, strictly prefix-free, one-way canonical byte representation:
 
-- All numeric types (`Byte`, `Short`, `Integer`, `Long`, `BigInt`, `BigInteger`, `Float`, `Double`, `Ratio`, `BigDecimal`) use transitive `==` value equivalence via reduced rationals (so `1`, `1.0`, `1M` and `0.1`, `0.1M`, `1/10` match, while `1/3` and `0.3333333333333333` stay distinct).
+- Numeric equivalence is controlled by Equibytes' `:numbers` policy (configured via `:memento.redis/numbers` or the optional `opts` map on `default-keys-generator`): `:value` (default, transitive `==` via reduced rationals), `:clojure` (Clojure `=` numeric categories), or `:strict` (concrete JVM numeric types and `BigDecimal` scale).
 - Sequential collections share one tag; unordered maps and sets are sorted by canonical element/entry bytes; records preserve class identity; `IObj` metadata is ignored.
 
 Prefix fields (`prefix`, `cache-name`, `segment-id`, `token`) are written uncompressed so prefix matching works directly on wire bytes. Variable tails (`args-key`, `secondary-id`) are preceded by a 1-byte mode tag (`0x00` raw Equibytes, `0x01` LZ4-compressed Equibytes with a 4-byte big-endian uncompressed length header). Tails exceeding 8 KB are compressed with `io.airlift.compress.lz4.Lz4Compressor` whenever compression shrinks them, leaving the uncompressed prefix intact for `SCAN MATCH` globs (which escape `*`, `?`, `[`, and `\` across all prefix bytes before appending `*`).
 
 ### Redis Key Kinds and Structures
 
-Default key kinds (where `space` defaults to `"M^"` and `sec` defaults to `"MS^"`):
+Default key kinds (where `space` defaults to `"M^"`, `sec` defaults to `"MS^"`, and `header` is `0x01` for `:value`, `0x11` for `:clojure`, or `0x21` for `:strict`):
 
 | Kind | Method / Role | Payload after `[0x00 0x3C]` | Redis Type |
 | :--- | :--- | :--- | :--- |
-| `0x01` | `entry-key` | `[0x01][equibytes(space)][0x01][equibytes(cache-name)][equibytes(segment-id)][tail(args)]` | String |
-| `0x02` | `epoch-key` | `[0x01][equibytes(sec)][0x02]` | String (integer counter) |
-| `0x03` | `sec-id-epochs-key` | `[0x01][equibytes(sec)][0x03]` | Hash (recent ID epochs + cutoff) |
-| `0x04` | `active-invalidation-records-key` | `[0x01][equibytes(sec)][0x04]` | Set of active record keys |
-| `0x05` | `active-invalidation-key` | `[0x01][equibytes(sec)][0x05][equibytes(token)]` | Hash (leased invalidation record) |
-| `0x06` | `sec-indexes-key` | `[0x01][equibytes(sec)][0x06]` | Set of non-empty `id_key`s |
-| `0x07` | `sec-index-id-key` (`id_key`) | `[0x01][equibytes(sec)][0x07][tail(sec-id)]` | Set of `entry_indexes_key`s |
-| `0x08` | `entry-sec-index-key` (`entry_indexes_key`) | `[0x01][equibytes(sec)][0x08][entry-key-payload-bytes]` | Hash (reverse index for one entry) |
+| `0x01` | `entry-key` | `[header][equibytes(space)][0x01][equibytes(cache-name)][equibytes(segment-id)][tail(args)]` | String |
+| `0x02` | `epoch-key` | `[header][equibytes(sec)][0x02]` | String (integer counter) |
+| `0x03` | `sec-id-epochs-key` | `[header][equibytes(sec)][0x03]` | Hash (recent ID epochs + cutoff) |
+| `0x04` | `active-invalidation-records-key` | `[header][equibytes(sec)][0x04]` | Set of active record keys |
+| `0x05` | `active-invalidation-key` | `[header][equibytes(sec)][0x05][equibytes(token)]` | Hash (leased invalidation record) |
+| `0x06` | `sec-indexes-key` | `[header][equibytes(sec)][0x06]` | Set of non-empty `id_key`s |
+| `0x07` | `sec-index-id-key` (`id_key`) | `[header][equibytes(sec)][0x07][tail(sec-id)]` | Set of `entry_indexes_key`s |
+| `0x08` | `entry-sec-index-key` (`entry_indexes_key`) | `[header][equibytes(sec)][0x08][entry-key-payload-bytes]` | Hash (reverse index for one entry) |
 
 Each `entry_indexes_key` reverse hash has the shape:
 

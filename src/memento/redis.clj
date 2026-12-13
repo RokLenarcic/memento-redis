@@ -48,23 +48,41 @@
 
 (defn sha256
   "Returns a `byte[]` SHA-256 digest of the Equibytes canonical binary encoding
-  of `o` (value-based equivalence with transitive numeric `==`).
+  of `o`.
+
+  The 1-arg form uses Equibytes' default `:value` numeric equivalence policy
+  (transitive numeric `==`). The 2-arg form accepts an Equibytes options map
+  (e.g. `{:numbers :clojure}` or `{:numbers :strict}`), a pre-compiled
+  `equibytes.core/options` instance, or `nil`.
 
   Use with `:memento.core/key-fn` to hash very large arguments into compact
-  fixed-size key tails. Note that default entry keys already apply LZ4
-  compression automatically on tails over 8 KB."
-  [o]
-  (keys/digest :sha-256 o))
+  fixed-size key tails (pass matching options such as
+  `#(mr/sha256 % {:numbers :clojure})` when using a non-default `mr/numbers`
+  policy). Note that default entry keys already apply LZ4 compression
+  automatically on tails over 8 KB."
+  ([o]
+   (keys/digest :sha-256 o))
+  ([o opts]
+   (keys/digest :sha-256 o opts)))
 
 (defn sha1
   "Returns a `byte[]` SHA-1 digest of the Equibytes canonical binary encoding
-  of `o` (value-based equivalence with transitive numeric `==`).
+  of `o`.
+
+  The 1-arg form uses Equibytes' default `:value` numeric equivalence policy
+  (transitive numeric `==`). The 2-arg form accepts an Equibytes options map
+  (e.g. `{:numbers :clojure}` or `{:numbers :strict}`), a pre-compiled
+  `equibytes.core/options` instance, or `nil`.
 
   Use with `:memento.core/key-fn` to hash very large arguments into compact
-  fixed-size key tails. Note that default entry keys already apply LZ4
-  compression automatically on tails over 8 KB."
-  [o]
-  (keys/digest :sha1 o))
+  fixed-size key tails (pass matching options such as
+  `#(mr/sha1 % {:numbers :clojure})` when using a non-default `mr/numbers`
+  policy). Note that default entry keys already apply LZ4 compression
+  automatically on tails over 8 KB."
+  ([o]
+   (keys/digest :sha1 o))
+  ([o opts]
+   (keys/digest :sha1 o opts)))
 
 (def keygen
   "Custom `memento.redis.keys/KeysGenerator` instance controlling Redis key layout.
@@ -81,6 +99,25 @@
     across restarts at the risk of collisions if multiple anonymous functions
     share a cache name without `:memento.core/id`"
   ::anon-key)
+
+(def numbers
+  "Controls Equibytes' `:numbers` equivalence policy used by the default
+  `KeysGenerator` for cache names, segment IDs, arguments, and secondary IDs.
+  Supported values:
+  - `:value` (default) — transitive numeric `==` across all finite numeric types
+    via reduced rationals (`1`, `(int 1)`, `1N`, `1.0`, `1M`, `1.00M` all match;
+    `0.1`, `0.1M`, `1/10` all match; `-0.0`, `0.0`, `0` all match)
+  - `:clojure` — Clojure `=` numeric categories (`1`, `(int 1)`, `1N` match;
+    `1.0` and `(float 1.0)` match with `-0.0` = `0.0`; `1.0M` = `1.00M` = `1M`;
+    integers, floats, decimals, and ratios stay distinct from one another)
+  - `:strict` — concrete JVM numeric types & `BigDecimal` scale (`(int 1)` ≠ `1`,
+    `1.0M` ≠ `1.00M`, `-0.0` ≠ `0.0`)
+
+  Each policy uses a distinct keyspace and secondary-index domain in Redis, so
+  caches with different `mr/numbers` policies do not collide and invalidate
+  secondary IDs according to their own numeric policy. Unused when a custom
+  `mr/keygen` is supplied."
+  ::numbers)
 
 (defn- redis-caches [cache]
   (cond

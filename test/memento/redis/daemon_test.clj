@@ -4,6 +4,7 @@
             [memento.redis.poll.daemon :as daemon]
             [memento.redis.test-util :as util]
             [memento.redis.util :as redis-util]
+            [memento.redis.worker-test-support :refer [eventually!]]
             [taoensso.carmine :as car])
   (:import (java.util.concurrent ConcurrentHashMap CountDownLatch ExecutionException TimeUnit)
            (memento.redis.poll Load MaintenanceWait$ForeignLoad)))
@@ -167,19 +168,10 @@
                                    state))}))]
     (.start t)
     (try
-      (loop [attempts 0]
-        (when (and (< attempts 300) (not= Thread$State/TIMED_WAITING (.getState t)))
-          (Thread/sleep 5)
-          (recur (inc attempts))))
+      (eventually! "Daemon did not start sleeping" #(= Thread$State/TIMED_WAITING (.getState t)))
       (.interrupt t)
-      (loop [attempts 0]
-        (when (and (< attempts 300) (< @steps 1))
-          (Thread/sleep 5)
-          (recur (inc attempts))))
-      (loop [attempts 0]
-        (when (and (< attempts 300) (not= Thread$State/TIMED_WAITING (.getState t)))
-          (Thread/sleep 5)
-          (recur (inc attempts))))
+      (eventually! "Daemon did not resume after interruption"
+                   #(and (= 1 @steps) (= Thread$State/TIMED_WAITING (.getState t))))
       (.interrupt t)
       (is (= true (deref second-step 3000 ::timeout)))
       (.join t 3000)
@@ -241,11 +233,8 @@
     (.put loads :owned owned-load)
     (.put loads :foreign foreign-load)
     (let [waiter (future (.awaitMaintenance foreign-load wait :foreign))]
-      (loop [attempts 0]
-        (when (and (< attempts 300) (not (identical? wait (.getMaintenanceWait foreign-load))))
-          (Thread/sleep 5)
-          (recur (inc attempts))))
-      (try
+       (try
+         (eventually! "Foreign load did not register its wait" #(identical? wait (.getMaintenanceWait foreign-load)))
         (with-redefs [loader/refresh-load-markers (fn [& _] (throw refresh-ex))
                       loader/cached-entries (fn [_ requests]
                                               (reset! polled (mapv first requests))
