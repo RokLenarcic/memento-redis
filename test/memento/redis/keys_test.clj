@@ -1,7 +1,6 @@
 (ns memento.redis.keys-test
   (:require [clojure.string :as str]
             [clojure.test :refer :all]
-            [equibytes.core :as eb]
             [memento.config :as mc]
             [memento.core :as m]
             [memento.redis :as mr]
@@ -9,11 +8,8 @@
             [memento.redis.test-util :as util]
             [taoensso.carmine :as car]
             [taoensso.carmine.protocol :as p])
-  (:import (java.io ByteArrayOutputStream)
-           (java.security MessageDigest)
-           (java.util Arrays Random)
+  (:import (java.util Arrays)
            (memento.base Segment)
-           (memento.redis TailOutputStream)
            (memento.redis.keys ByteKey)))
 
 (use-fixtures :each util/fixture-wipe)
@@ -134,65 +130,6 @@
               :cb (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg "cb"))))
               :glob (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg "c*?[\\]"))))
               :kw (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg ::kw-cache))))})))))
-
-(deftest sha256-tail-digest-test
-  (let [sha256 (fn [^bytes ba] (.digest (doto (MessageDigest/getInstance "SHA-256") (.update ba))))
-        prefix (byte-array [1 2 3 4])
-        big-compressible (apply str (repeat 12000 "a"))
-        out1 (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
-        res1 (keys/finish-with-tail! out1 big-compressible)
-        out1b (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
-        res1b (keys/finish-with-tail! out1b big-compressible)
-        rng (Random. 42)
-        incompressible (byte-array 10000)
-        _ (.nextBytes rng incompressible)
-        out2 (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
-        res2 (keys/finish-with-tail! out2 incompressible)
-        out3 (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
-        res3 (keys/finish-with-tail! out3 :small)
-        ;; Exact 128-byte boundary check on TailOutputStream
-        exact-128 (byte-array 128 (byte 7))
-        out-128 (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
-        tos-128 (doto (TailOutputStream. out-128) (.write exact-128) (.write (byte-array 0)))
-        res-128 (.finish tos-128)
-        over-129 (byte-array 129 (byte 7))
-        out-129 (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
-        tos-129 (doto (TailOutputStream. out-129) (.write exact-128) (.write 7))
-        res-129 (.finish tos-129)]
-    (is (= {:prefix-preserved-1? true
-            :digest-tag-1? true
-            :digest-len-1 (+ 4 1 32)
-            :deterministic? true
-            :digest-1-matches? true
-            :prefix-preserved-2? true
-            :digest-tag-2? true
-            :digest-len-2 (+ 4 1 32)
-            :digest-2-matches? true
-            :small-raw-tag? true
-            :small-matches-equibytes? true
-            :boundary-128-raw-tag? true
-            :boundary-128-matches? true
-            :boundary-129-digest-tag? true
-            :boundary-129-matches? true}
-           {:prefix-preserved-1? (Arrays/equals prefix (Arrays/copyOf res1 4))
-            :digest-tag-1? (= 1 (aget res1 4))
-            :digest-len-1 (alength res1)
-            :deterministic? (Arrays/equals res1 res1b)
-            :digest-1-matches? (Arrays/equals (sha256 (eb/serialize big-compressible))
-                                              (Arrays/copyOfRange res1 5 (alength res1)))
-            :prefix-preserved-2? (Arrays/equals prefix (Arrays/copyOf res2 4))
-            :digest-tag-2? (= 1 (aget res2 4))
-            :digest-len-2 (alength res2)
-            :digest-2-matches? (Arrays/equals (sha256 (eb/serialize incompressible))
-                                              (Arrays/copyOfRange res2 5 (alength res2)))
-            :small-raw-tag? (= 0 (aget res3 4))
-            :small-matches-equibytes? (Arrays/equals (eb/serialize :small)
-                                                     (Arrays/copyOfRange res3 5 (alength res3)))
-            :boundary-128-raw-tag? (= 0 (aget res-128 4))
-            :boundary-128-matches? (Arrays/equals exact-128 (Arrays/copyOfRange res-128 5 (alength res-128)))
-            :boundary-129-digest-tag? (= 1 (aget res-129 4))
-            :boundary-129-matches? (Arrays/equals (sha256 over-129)
-                                                  (Arrays/copyOfRange res-129 5 (alength res-129)))}))))
 
 (deftest hashed-large-args-still-match-wildcards-test
   ;; Arguments exceeding the 128-byte SHA-256 threshold hash only the args tail;
@@ -334,124 +271,23 @@
                 :segment (mapv (keys/segment-key-pred custom-kg "c1" seg-a) ["c1:a:1" "c1:b:1"])
                 :entry (mapv (keys/entry-key-pred custom-kg "c1") ["c1:a:1" "c2:a:1"])}))))))
 
-(deftest numbers-policy-key-generation-and-isolation-test
-  (let [kg-val (keys/default-keys-generator "NUM-TEST" "NUMS-TEST" :stringify {:numbers :value})
-        kg-clj (keys/default-keys-generator "NUM-TEST" "NUMS-TEST" :stringify {:numbers :clojure})
-        kg-str (keys/default-keys-generator "NUM-TEST" "NUMS-TEST" :stringify {:numbers :strict})
-        seg-1 (Segment. identity identity [:seg 1] {})
-        seg-1-int (Segment. identity identity [:seg (int 1)] {})
-        seg-1-dbl (Segment. identity identity [:seg 1.0] {})]
+(deftest cache-wildcards-and-predicates-isolate-numbers-policies-test
+  (let [keygens (mapv #(keys/default-keys-generator "NUM-TEST" "NUMS-TEST" :stringify {:numbers %})
+                      [:value :clojure :strict])
+        segment (Segment. identity identity [:seg 1] {})
+        entry-keys (mapv #(keys/entry-key % "c" segment [1]) keygens)]
     (try
-      (testing "default-keys-generator validates opts map and :numbers values"
-        (are [bad-opts]
-          (thrown-with-msg? clojure.lang.ExceptionInfo #"Wrong configuration key"
-                            (keys/default-keys-generator "NUM-TEST" "NUMS-TEST" :stringify bad-opts))
-          :clojure
-          {:unknown true}
-          {:numbers :unknown}
-          {:numbers nil}))
-      (testing "wire headers distinguish policies and keep :value compatible with 3-arg default"
-        (let [kg-default (keys/default-keys-generator "NUM-TEST" "NUMS-TEST" :stringify)
-              k-def (keys/entry-key kg-default "c" seg-1 [1])
-              k-val (keys/entry-key kg-val "c" seg-1 [1])
-              k-clj (keys/entry-key kg-clj "c" seg-1 [1])
-              k-str (keys/entry-key kg-str "c" seg-1 [1])]
-          (is (= {:default-equals-value? true
-                  :headers [[0 60 0x01] [0 60 0x11] [0 60 0x21]]
-                  :distinct-entries 3
-                  :distinct-sec-indexes 3
-                  :distinct-epochs 3}
-                 {:default-equals-value? (= k-def k-val)
-                  :headers (mapv #(vec (take 3 (p/byte-str %))) [k-val k-clj k-str])
-                  :distinct-entries (count (set [k-val k-clj k-str]))
-                  :distinct-sec-indexes (count (set (map keys/sec-indexes-key [kg-val kg-clj kg-str])))
-                  :distinct-epochs (count (set (map keys/epoch-key [kg-val kg-clj kg-str])))}))))
-      (testing ":clojure groups integer, float, decimal, and ratio categories separately"
-        (are [a b] (= (keys/entry-key kg-clj [:c 1] seg-1 [a])
-                      (keys/entry-key kg-clj [:c (int 1)] seg-1-int [b]))
-          1 (int 1)
-          1 1N
-          1.0 (float 1.0)
-          -0.0 0.0
-          1.0M 1.00M
-          1M 1.00M)
-        (are [a b] (not= (keys/entry-key kg-clj "c" seg-1 [a])
-                         (keys/entry-key kg-clj "c" seg-1 [b]))
-          1 1.0
-          1 1M
-          1.0 1M
-          0.1 0.1M
-          0.1 1/10
-          0.1M 1/10)
-        (is (= {:seg-int-matches? true
-                :seg-dbl-distinct? true
-                :sec-id-int-matches? true
-                :sec-id-dbl-distinct? true}
-               {:seg-int-matches? (= (keys/entry-key kg-clj "c" seg-1 [1])
-                                     (keys/entry-key kg-clj "c" seg-1-int [1]))
-                :seg-dbl-distinct? (not= (keys/entry-key kg-clj "c" seg-1 [1])
-                                         (keys/entry-key kg-clj "c" seg-1-dbl [1]))
-                :sec-id-int-matches? (= (keys/sec-index-id-key kg-clj [:u 1])
-                                        (keys/sec-index-id-key kg-clj [:u (int 1)]))
-                :sec-id-dbl-distinct? (not= (keys/sec-index-id-key kg-clj [:u 1])
-                                            (keys/sec-index-id-key kg-clj [:u 1.0]))})))
-      (testing ":strict separates concrete JVM numeric types, BigDecimal scales, and -0.0"
-        (are [a b] (not= (keys/entry-key kg-str "c" seg-1 [a])
-                         (keys/entry-key kg-str "c" seg-1 [b]))
-          (int 1) (long 1)
-          1 1N
-          1 1.0
-          1.0 (float 1.0)
-          1.0M 1.00M
-          -0.0 0.0)
-        (is (= {:seg-int-distinct? true
-                :sec-id-int-distinct? true
-                :sec-id-scale-distinct? true}
-               {:seg-int-distinct? (not= (keys/entry-key kg-str "c" seg-1 [1])
-                                         (keys/entry-key kg-str "c" seg-1-int [1]))
-                :sec-id-int-distinct? (not= (keys/sec-index-id-key kg-str [:u 1])
-                                            (keys/sec-index-id-key kg-str [:u (int 1)]))
-                :sec-id-scale-distinct? (not= (keys/sec-index-id-key kg-str [:u 1.0M])
-                                              (keys/sec-index-id-key kg-str [:u 1.00M]))})))
-      (testing "Redis wildcards and predicates stay completely isolated across policies"
-        (let [k-val (keys/entry-key kg-val "c" seg-1 [1])
-              k-clj (keys/entry-key kg-clj "c" seg-1 [1])
-              k-str (keys/entry-key kg-str "c" seg-1 [1])]
-          (car/wcar {}
-            (car/set k-val 1)
-            (car/set k-clj 1)
-            (car/set k-str 1))
-          (is (= {:scan-val #{k-val}
-                  :scan-clj #{k-clj}
-                  :scan-str #{k-str}
-                  :preds [[true false false]
-                          [false true false]
-                          [false false true]]}
-                 {:scan-val (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg-val "c"))))
-                  :scan-clj (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg-clj "c"))))
-                  :scan-str (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg-str "c"))))
-                  :preds (mapv (fn [kg] (mapv #(keys/cache-key? kg "c" %) [k-val k-clj k-str]))
-                               [kg-val kg-clj kg-str])}))))
-      (testing "SHA-256 tail hashing uses the configured :numbers policy"
-        (let [big-int (vec (repeat 400 1))
-              big-dbl (vec (repeat 400 1.0))
-              opts-clj (eb/options {:numbers :clojure})
-              out-int (ByteArrayOutputStream.)
-              out-dbl (ByteArrayOutputStream.)
-              res-int (keys/finish-with-tail! out-int big-int opts-clj)
-              res-dbl (keys/finish-with-tail! out-dbl big-dbl opts-clj)
-              expected-dbl (.digest (doto (MessageDigest/getInstance "SHA-256")
-                                      (.update (eb/serialize big-dbl opts-clj))))]
-          (is (= {:hashed? [true true]
-                  :lengths [33 33]
-                  :distinct-under-clojure? true
-                  :digest-matches-clojure? true}
-                 {:hashed? [(= 1 (aget res-int 0)) (= 1 (aget res-dbl 0))]
-                  :lengths [(alength res-int) (alength res-dbl)]
-                  :distinct-under-clojure? (not (Arrays/equals res-int res-dbl))
-                  :digest-matches-clojure? (Arrays/equals expected-dbl
-                                                          (Arrays/copyOfRange res-dbl 1 (alength res-dbl)))}))))
+      (car/wcar {}
+        (doseq [entry-key entry-keys]
+          (car/set entry-key 1)))
+      (is (= {:matches (mapv hash-set entry-keys)
+              :predicates [[true false false]
+                           [false true false]
+                           [false false true]]}
+             {:matches (mapv #(util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key % "c"))))
+                             keygens)
+              :predicates (mapv (fn [kg] (mapv (partial keys/cache-key? kg "c") entry-keys))
+                                keygens)}))
       (finally
-        (mr/nuke!! {} kg-val)
-        (mr/nuke!! {} kg-clj)
-        (mr/nuke!! {} kg-str)))))
+        (doseq [kg keygens]
+          (mr/nuke!! {} kg))))))

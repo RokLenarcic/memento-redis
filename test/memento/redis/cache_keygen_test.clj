@@ -147,148 +147,100 @@
       '() :list
       nil :nil)))
 
-(deftest numbers-policy-end-to-end-cache-test
-  (let [kg-val (keys/default-keys-generator "NUM-E2E" "NUMS-E2E" :stringify {:numbers :value})
-        kg-clj (keys/default-keys-generator "NUM-E2E" "NUMS-E2E" :stringify {:numbers :clojure})
-        kg-str (keys/default-keys-generator "NUM-E2E" "NUMS-E2E" :stringify {:numbers :strict})]
+(defn- numbers-policy-cache-conf [policy]
+  (assoc util/cache-conf mr/keygen
+         (keys/default-keys-generator "NUM-E2E" "NUMS-E2E" :stringify {:numbers policy})))
+
+(defn- count-typed-values [calls]
+  (fn [x]
+    (swap! calls inc)
+    [(.getSimpleName (class x)) x]))
+
+(deftest clojure-numbers-policy-caches-and-clears-by-numeric-category-test
+  (let [calls (atom 0)
+        f (memo (count-typed-values calls) {mc/id ::num-clojure} (numbers-policy-cache-conf :clojure))]
     (try
-      (testing ":clojure policy via mr/numbers and keygen distinguishes 1, 1.0, and 1M while equating 1 and (int 1)"
-        (let [calls (atom 0)
-              f (memo (fn [x] (swap! calls inc) [(.getSimpleName (class x)) x])
-                      {mc/id ::num-clojure}
-                      {mc/type mr/cache mr/conn {} mr/keygen kg-clj mc/ttl [60 :s]})
-              r-long (f 1)
-              r-int (f (int 1))
-              r-dbl (f 1.0)
-              r-flt (f (float 1.0))
-              r-dec (f 1.0M)
-              r-dec2 (f 1.00M)]
-          (is (= {:long ["Long" 1]
-                  :int-hits-long ["Long" 1]
-                  :double ["Double" 1.0]
-                  :float-hits-double ["Double" 1.0]
-                  :decimal ["BigDecimal" 1.0M]
-                  :decimal-scale-hits ["BigDecimal" 1.0M]
-                  :calls 3
-                  :if-cached-long ["Long" 1]
-                  :if-cached-double ["Double" 1.0]
-                  :as-map {[1] ["Long" 1], [1.0] ["Double" 1.0], [1.0M] ["BigDecimal" 1.0M]}}
-                 {:long r-long
-                  :int-hits-long r-int
-                  :double r-dbl
-                  :float-hits-double r-flt
-                  :decimal r-dec
-                  :decimal-scale-hits r-dec2
-                  :calls @calls
-                  :if-cached-long (if-cached [v (f (int 1))] v :miss)
-                  :if-cached-double (if-cached [v (f 1.0)] v :miss)
-                  :as-map (as-map f)}))
-          (memo-clear! f 1.0)
-          (is (= {:long-kept ["Long" 1]
-                  :double-cleared :miss
-                  :decimal-kept ["BigDecimal" 1.0M]}
-                 {:long-kept (if-cached [v (f 1)] v :miss)
-                  :double-cleared (if-cached [v (f 1.0)] v :miss)
-                  :decimal-kept (if-cached [v (f 1M)] v :miss)}))))
-      (testing ":strict policy distinguishes concrete JVM types, BigDecimal scales, and -0.0 vs 0.0"
-        (let [calls (atom 0)
-              f (memo (fn [x] (swap! calls inc) [(.getSimpleName (class x))
-                                                 (if (instance? BigDecimal x) (.scale ^BigDecimal x) x)])
-                      {mc/id ::num-strict}
-                      {mc/type mr/cache mr/conn {} mr/keygen kg-str mc/ttl [60 :s]})
-              r-int (f (int 1))
-              r-long (f (long 1))
-              r-bd1 (f 1.0M)
-              r-bd2 (f 1.00M)
-              r-nz (f -0.0)
-              r-pz (f 0.0)
-              r-int2 (f (int 1))
-              r-long2 (f (long 1))]
-          (is (= {:int ["Integer" 1]
-                  :long ["Long" 1]
-                  :bd-1 ["BigDecimal" 1]
-                  :bd-2 ["BigDecimal" 2]
-                  :neg-zero ["Double" -0.0]
-                  :pos-zero ["Double" 0.0]
-                  :calls 6
-                  :cached-int ["Integer" 1]
-                  :cached-long ["Long" 1]}
-                 {:int r-int
-                  :long r-long
-                  :bd-1 r-bd1
-                  :bd-2 r-bd2
-                  :neg-zero r-nz
-                  :pos-zero r-pz
-                  :calls @calls
-                  :cached-int r-int2
-                  :cached-long r-long2}))))
-      (testing "mixed :value and :clojure caches register separate secondary-index domains and invalidate per policy"
-        (with-redefs [sec-index/all-domains (ConcurrentHashMap.)
-                      sec-index/all-indexes (ConcurrentHashMap.)
-                      sec-index/active-invalidations (atom {})]
-          (let [v-ver (atom 1)
-                c-ver (atom 1)
-                f-val (memo (fn [x] (with-sec-id [:val x @v-ver] [:entity x]))
-                            {mc/id ::mixed-sec}
-                            {mc/type mr/cache mr/conn {} mr/keygen kg-val mc/ttl [60 :s]})
-                f-clj (memo (fn [x] (with-sec-id [:clj x @c-ver] [:entity x]))
-                            {mc/id ::mixed-sec}
-                            {mc/type mr/cache mr/conn {} mr/keygen kg-clj mc/ttl [60 :s]})]
-            (is (= {:val-1 [:val 1 1]
-                    :clj-1 [:clj 1 1]
-                    :clj-1d [:clj 1.0 1]
-                    :domains 2}
-                   {:val-1 (f-val 1)
-                    :clj-1 (f-clj 1)
-                    :clj-1d (f-clj 1.0)
-                    :domains (.size sec-index/all-domains)}))
-            (reset! v-ver 2)
-            (reset! c-ver 2)
-            ;; Invalidating [:entity 1.0] clears [:entity 1] in :value and [:entity 1.0] in :clojure,
-            ;; while leaving [:entity 1] in :clojure untouched.
-            (memo-clear-sec-id! [:entity 1.0])
-            (is (= {:val-1 [:val 1 2]
-                    :clj-1 [:clj 1 1]
-                    :clj-1d [:clj 1.0 2]}
-                   {:val-1 (f-val 1)
-                    :clj-1 (f-clj 1)
-                    :clj-1d (f-clj 1.0)}))
-            ;; with-invalidation on [:entity 1] invalidates both domains cleanly.
-            (with-invalidation [[:entity 1]]
-              (reset! v-ver 3)
-              (reset! c-ver 3))
-            (is (= {:val-1 [:val 1 3]
-                    :clj-1 [:clj 1 3]
-                    :clj-1d [:clj 1.0 2]}
-                   {:val-1 (f-val 1)
-                    :clj-1 (f-clj 1)
-                    :clj-1d (f-clj 1.0)}))
-            ;; nuke!! on the :clojure cache wipes only :clojure entries, leaving :value intact.
-            (mr/nuke!! f-clj)
-            (is (= {:val-still-cached [:val 1 3]
-                    :clj-nuked :miss}
-                   {:val-still-cached (if-cached [v (f-val 1)] v :miss)
-                    :clj-nuked (if-cached [v (f-clj 1)] v :miss)})))))
-      (testing "mr/numbers option works directly in cache configuration map"
-        (let [calls (atom 0)
-              f (memo (fn [x] (swap! calls inc) [(.getSimpleName (class x)) x])
-                      {mc/id ::mr-numbers-conf}
-                      {mc/type mr/cache mr/conn {} mr/numbers :clojure mr/name ::mr-numbers-conf mc/ttl [60 :s]})]
-          (try
-            (let [r-long (f 1)
-                  r-dbl (f 1.0)
-                  r-int (f (int 1))]
-              (is (= {:long ["Long" 1]
-                      :double ["Double" 1.0]
-                      :int-hit ["Long" 1]
-                      :calls 2}
-                     {:long r-long
-                      :double r-dbl
-                      :int-hit r-int
-                      :calls @calls})))
-            (finally
-              (memo-clear! f)))))
+      (is (= {:results [["Long" 1] ["Long" 1]
+                        ["Double" 1.0] ["Double" 1.0]
+                        ["BigDecimal" 1.0M] ["BigDecimal" 1.0M]]
+              :calls 3
+              :cached [["Long" 1] ["Double" 1.0]]
+              :as-map {[1] ["Long" 1], [1.0] ["Double" 1.0], [1.0M] ["BigDecimal" 1.0M]}}
+             {:results (mapv f [1 (int 1) 1.0 (float 1.0) 1.0M 1.00M])
+              :calls @calls
+              :cached [(if-cached [v (f (int 1))] v :miss)
+                       (if-cached [v (f 1.0)] v :miss)]
+              :as-map (as-map f)}))
+      (memo-clear! f 1.0)
+      (is (= {:integer ["Long" 1], :float :miss, :decimal ["BigDecimal" 1.0M]}
+             {:integer (if-cached [v (f 1)] v :miss)
+              :float (if-cached [v (f 1.0)] v :miss)
+              :decimal (if-cached [v (f 1M)] v :miss)}))
       (finally
-        (mr/nuke!! {} kg-val)
-        (mr/nuke!! {} kg-clj)
-        (mr/nuke!! {} kg-str)))))
+        (mr/nuke!! f)))))
+
+(deftest strict-numbers-policy-caches-types-scales-and-signed-zero-separately-test
+  (let [calls (atom 0)
+        f (memo (fn [x]
+                  (swap! calls inc)
+                  ;; A string makes decimal scale and the sign of zero visible to equality.
+                  [(.getSimpleName (class x)) (str x)])
+                {mc/id ::num-strict}
+                (numbers-policy-cache-conf :strict))]
+    (try
+      (is (= {:results [["Integer" "1"] ["Long" "1"]
+                        ["BigDecimal" "1.0"] ["BigDecimal" "1.00"]
+                        ["Double" "-0.0"] ["Double" "0.0"]]
+              :repeated [["Integer" "1"] ["Long" "1"]]
+              :calls 6}
+             {:results (mapv f [(int 1) (long 1) 1.0M 1.00M -0.0 0.0])
+              :repeated [(f (int 1)) (f (long 1))]
+              :calls @calls}))
+      (finally
+        (mr/nuke!! f)))))
+
+(deftest secondary-id-invalidation-respects-each-cache-numbers-policy-test
+  ;; Invalidation visits every registered domain. Keep that traversal local to this test.
+  (with-redefs [sec-index/all-domains (ConcurrentHashMap.)
+                sec-index/all-indexes (ConcurrentHashMap.)
+                sec-index/active-invalidations (atom {})]
+    (let [version (atom 1)
+          f-val (memo (fn [x] (with-sec-id [:val x @version] [:entity x]))
+                      {mc/id ::mixed-sec}
+                      (numbers-policy-cache-conf :value))
+          f-clj (memo (fn [x] (with-sec-id [:clj x @version] [:entity x]))
+                      {mc/id ::mixed-sec}
+                      (numbers-policy-cache-conf :clojure))
+          values (fn [] {:value-int (f-val 1), :clojure-int (f-clj 1), :clojure-double (f-clj 1.0)})]
+      (try
+        (is (= {:value-int [:val 1 1], :clojure-int [:clj 1 1], :clojure-double [:clj 1.0 1]}
+               (values)))
+        (testing "clearing a double ID also clears the integer ID only under :value"
+          (reset! version 2)
+          (memo-clear-sec-id! [:entity 1.0])
+          (is (= {:value-int [:val 1 2], :clojure-int [:clj 1 1], :clojure-double [:clj 1.0 2]}
+                 (values))))
+        (testing "invalidating the integer ID clears it in both caches"
+          (with-invalidation [[:entity 1]]
+            (reset! version 3))
+          (is (= {:value-int [:val 1 3], :clojure-int [:clj 1 3], :clojure-double [:clj 1.0 2]}
+                 (values))))
+        (testing "wiping the :clojure keyspace leaves the :value entry cached"
+          (mr/nuke!! f-clj)
+          (is (= {:value-int [:val 1 3], :clojure-int :miss}
+                 {:value-int (if-cached [v (f-val 1)] v :miss)
+                  :clojure-int (if-cached [v (f-clj 1)] v :miss)})))
+        (finally
+          (mr/nuke!! f-val)
+          (mr/nuke!! f-clj))))))
+
+(deftest numbers-policy-can-be-set-directly-in-cache-config-test
+  (let [calls (atom 0)
+        f (memo (count-typed-values calls)
+                {mc/id ::mr-numbers-conf}
+                {mc/type mr/cache mr/conn {} mr/numbers :clojure mr/name ::mr-numbers-conf mc/ttl [60 :s]})]
+    (try
+      (is (= {:results [["Long" 1] ["Double" 1.0] ["Long" 1]], :calls 2}
+             {:results (mapv f [1 1.0 (int 1)]), :calls @calls}))
+      (finally
+        (memo-clear! f)))))

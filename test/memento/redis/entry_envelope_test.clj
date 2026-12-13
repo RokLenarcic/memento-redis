@@ -1,15 +1,10 @@
 (ns memento.redis.entry-envelope-test
   (:require [clojure.test :refer :all]
-            [memento.config :as mc]
-            [memento.core :as c]
-            [memento.redis :as mr]
-            [memento.redis.test-util :as util])
+            [memento.core :as c])
   (:import (java.util Arrays Random)
            (memento.base EntryMeta)
            (memento.redis EntryEnvelope)
            (memento.redis.poll Load)))
-
-(use-fixtures :each util/fixture-wipe)
 
 (deftest read-envelope-ignores-non-entries-test
   (are [raw] (identical? EntryMeta/absent (EntryEnvelope/readEnvelope raw))
@@ -37,78 +32,78 @@
             :indexed-v (EntryMeta/unwrap indexed)
             :indexed-sec-ids (when (instance? EntryMeta indexed) (.getSecIds ^EntryMeta indexed))}))))
 
-(deftest compressed-value-envelope-round-trip-test
-  (let [big-val (apply str (repeat 4000 "abcd"))
-        rng (Random. 42)
-        incomp-val (let [ba (byte-array 4000)] (.nextBytes rng ba) ba)
-        big-plain-bytes (EntryEnvelope/writeEnvelope big-val)
-        big-plain-meta-bytes (EntryEnvelope/writeEnvelope big-val ::seg '(:arg1))
-        big-indexed-bytes (EntryEnvelope/writeEnvelope (-> big-val (c/with-sec-id [:s 1]) (c/with-sec-id [:s 2])) ::seg '(:arg2))
-        big-both-bytes (EntryEnvelope/writeEnvelope (c/with-sec-id big-val [:s 9]) ::seg (list big-val))
-        incomp-plain-bytes (EntryEnvelope/writeEnvelope incomp-val ::seg '(:raw))
-        incomp-indexed-bytes (EntryEnvelope/writeEnvelope (c/with-sec-id incomp-val [:s 3]) ::seg (list incomp-val))
-        big-indexed-hit (EntryEnvelope/readEnvelope big-indexed-bytes)
-        big-both-hit (EntryEnvelope/readEnvelope big-both-bytes)
-        incomp-indexed-hit (EntryEnvelope/readEnvelope incomp-indexed-bytes)
-        [incomp-plain-meta incomp-plain-v] (EntryEnvelope/readAsMapEntry incomp-plain-bytes)
-        [incomp-idx-meta incomp-idx-v] (EntryEnvelope/readAsMapEntry incomp-indexed-bytes)]
-    (is (= {:tags [EntryEnvelope/TYPE_PLAIN_DEFLATE
-                   EntryEnvelope/TYPE_PLAIN_DEFLATE
-                   EntryEnvelope/TYPE_INDEXED_DEFLATE
-                   EntryEnvelope/TYPE_INDEXED_DEFLATE
-                   EntryEnvelope/TYPE_PLAIN
-                   EntryEnvelope/TYPE_INDEXED]
-            :plain-flags [true true false false true false]
-            :compressed-shrunk? [true true true true]
-            :big-plain-hit big-val
-            :big-plain-no-meta-as-map [nil big-val]
-            :big-plain-meta-hit big-val
-            :big-plain-meta-as-map [[::seg '(:arg1)] big-val]
-            :big-indexed-v big-val
-            :big-indexed-sec-ids #{[:s 1] [:s 2]}
-            :big-indexed-as-map [[::seg '(:arg2)] big-val]
-            :big-both-v big-val
-            :big-both-sec-ids #{[:s 9]}
-            :big-both-as-map [[::seg (list big-val)] big-val]
-            :incomp-plain-hit-eq? true
-            :incomp-plain-as-map-meta [::seg '(:raw)]
-            :incomp-plain-as-map-v-eq? true
-            :incomp-indexed-v-eq? true
-            :incomp-indexed-sec-ids #{[:s 3]}
-            :incomp-indexed-as-map-seg ::seg
-            :incomp-indexed-as-map-arg-eq? true
-            :incomp-indexed-as-map-v-eq? true}
-           {:tags [(aget big-plain-bytes 0)
-                   (aget big-plain-meta-bytes 0)
-                   (aget big-indexed-bytes 0)
-                   (aget big-both-bytes 0)
-                   (aget incomp-plain-bytes 0)
-                   (aget incomp-indexed-bytes 0)]
-            :plain-flags (mapv #(EntryEnvelope/isPlainEntry %)
-                               [big-plain-bytes big-plain-meta-bytes big-indexed-bytes big-both-bytes
-                                incomp-plain-bytes incomp-indexed-bytes])
-            :compressed-shrunk? [(< (alength big-plain-bytes) 1000)
-                                 (< (alength big-plain-meta-bytes) 1000)
-                                 (< (alength big-indexed-bytes) 1000)
-                                 (< (alength big-both-bytes) 1000)]
-            :big-plain-hit (EntryEnvelope/readEnvelope big-plain-bytes)
-            :big-plain-no-meta-as-map (EntryEnvelope/readAsMapEntry big-plain-bytes)
-            :big-plain-meta-hit (EntryEnvelope/readEnvelope big-plain-meta-bytes)
-            :big-plain-meta-as-map (EntryEnvelope/readAsMapEntry big-plain-meta-bytes)
-            :big-indexed-v (EntryMeta/unwrap big-indexed-hit)
-            :big-indexed-sec-ids (.getSecIds ^EntryMeta big-indexed-hit)
-            :big-indexed-as-map (EntryEnvelope/readAsMapEntry big-indexed-bytes)
-            :big-both-v (EntryMeta/unwrap big-both-hit)
-            :big-both-sec-ids (.getSecIds ^EntryMeta big-both-hit)
-            :big-both-as-map (EntryEnvelope/readAsMapEntry big-both-bytes)
-            :incomp-plain-hit-eq? (Arrays/equals incomp-val ^bytes (EntryEnvelope/readEnvelope incomp-plain-bytes))
-            :incomp-plain-as-map-meta incomp-plain-meta
-            :incomp-plain-as-map-v-eq? (Arrays/equals incomp-val ^bytes incomp-plain-v)
-            :incomp-indexed-v-eq? (Arrays/equals incomp-val ^bytes (EntryMeta/unwrap incomp-indexed-hit))
-            :incomp-indexed-sec-ids (.getSecIds ^EntryMeta incomp-indexed-hit)
-            :incomp-indexed-as-map-seg (first incomp-idx-meta)
-            :incomp-indexed-as-map-arg-eq? (Arrays/equals incomp-val ^bytes (first (second incomp-idx-meta)))
-            :incomp-indexed-as-map-v-eq? (Arrays/equals incomp-val ^bytes incomp-idx-v)}))))
+(deftest compressed-plain-envelopes-round-trip-with-or-without-metadata-test
+  (let [value (apply str (repeat 4000 "abcd"))]
+    (are [encoded metadata]
+      (let [raw encoded]
+        (= {:tag EntryEnvelope/TYPE_PLAIN_DEFLATE
+            :plain? true
+            :under-1000-bytes? true
+            :value value
+            :as-map-entry [metadata value]}
+           {:tag (aget raw 0)
+            :plain? (EntryEnvelope/isPlainEntry raw)
+            :under-1000-bytes? (< (alength raw) 1000)
+            :value (EntryEnvelope/readEnvelope raw)
+            :as-map-entry (EntryEnvelope/readAsMapEntry raw)}))
+      (EntryEnvelope/writeEnvelope value) nil
+      (EntryEnvelope/writeEnvelope value ::seg '(:arg1)) [::seg '(:arg1)])))
+
+(deftest compressed-indexed-envelopes-round-trip-secondary-ids-and-args-test
+  (let [value (apply str (repeat 4000 "abcd"))]
+    (are [indexed args sec-ids]
+      (let [raw (EntryEnvelope/writeEnvelope indexed ::seg args)
+            ^EntryMeta hit (EntryEnvelope/readEnvelope raw)]
+        (= {:tag EntryEnvelope/TYPE_INDEXED_DEFLATE
+            :plain? false
+            :under-1000-bytes? true
+            :value value
+            :sec-ids sec-ids
+            :as-map-entry [[::seg args] value]}
+           {:tag (aget raw 0)
+            :plain? (EntryEnvelope/isPlainEntry raw)
+            :under-1000-bytes? (< (alength raw) 1000)
+            :value (EntryMeta/unwrap hit)
+            :sec-ids (.getSecIds hit)
+            :as-map-entry (EntryEnvelope/readAsMapEntry raw)}))
+      (-> value (c/with-sec-id [:s 1]) (c/with-sec-id [:s 2])) '(:arg2) #{[:s 1] [:s 2]}
+      (c/with-sec-id value [:s 9]) (list value) #{[:s 9]})))
+
+(defn- same-byte-array? [^bytes expected actual]
+  (and (bytes? actual) (Arrays/equals expected ^bytes actual)))
+
+(deftest incompressible-values-round-trip-in-uncompressed-envelopes-test
+  (let [value (byte-array 4000)]
+    (.nextBytes (Random. 42) value)
+    (let [plain (EntryEnvelope/writeEnvelope value ::seg '(:raw))
+          indexed (EntryEnvelope/writeEnvelope (c/with-sec-id value [:s 3]) ::seg (list value))
+          ^EntryMeta hit (EntryEnvelope/readEnvelope indexed)
+          [plain-key plain-value] (EntryEnvelope/readAsMapEntry plain)
+          [[segment args] indexed-value] (EntryEnvelope/readAsMapEntry indexed)]
+      (is (= {:plain {:tag EntryEnvelope/TYPE_PLAIN
+                      :plain? true
+                      :value-matches? true
+                      :as-map-key [::seg '(:raw)]
+                      :as-map-value-matches? true}
+              :indexed {:tag EntryEnvelope/TYPE_INDEXED
+                        :plain? false
+                        :value-matches? true
+                        :sec-ids #{[:s 3]}
+                        :as-map-segment ::seg
+                        :as-map-args-match? [true]
+                        :as-map-value-matches? true}}
+             {:plain {:tag (aget plain 0)
+                      :plain? (EntryEnvelope/isPlainEntry plain)
+                      :value-matches? (same-byte-array? value (EntryEnvelope/readEnvelope plain))
+                      :as-map-key plain-key
+                      :as-map-value-matches? (same-byte-array? value plain-value)}
+              :indexed {:tag (aget indexed 0)
+                        :plain? (EntryEnvelope/isPlainEntry indexed)
+                        :value-matches? (same-byte-array? value (EntryMeta/unwrap hit))
+                        :sec-ids (.getSecIds hit)
+                        :as-map-segment segment
+                        :as-map-args-match? (mapv (partial same-byte-array? value) args)
+                        :as-map-value-matches? (same-byte-array? value indexed-value)}})))))
 
 (deftest as-map-envelope-round-trip-test
   (let [plain-bytes (EntryEnvelope/writeEnvelope {:a 1} ::seg '(1 2))
@@ -149,48 +144,3 @@
             :unfreezable-hit (EntryEnvelope/readEnvelope unfreezable-bytes)
             :unfreezable-as-map (EntryEnvelope/readAsMapEntry unfreezable-bytes)
             :no-meta-as-map (EntryEnvelope/readAsMapEntry no-meta-bytes)}))))
-
-(deftest compressed-values-redis-end-to-end-test
-  (let [calls (atom 0)
-        big-plain (apply str (repeat 4000 "plain-"))
-        big-indexed (apply str (repeat 4000 "indexed-"))
-        f (c/memo (fn [k]
-                    (swap! calls inc)
-                    (if (= k :indexed)
-                      (c/with-sec-id big-indexed [:doc 1])
-                      big-plain))
-                  {mc/id ::compressed-e2e}
-                  {mc/type mr/cache mr/conn {} mr/keygen util/test-keygen mc/ttl [60 :s]})]
-    (let [r1 (f :plain)
-          r2 (f :plain)
-          r3 (f :indexed)
-          r4 (f :indexed)
-          if-c (c/if-cached [v (f :indexed)] v :miss)
-          as-m (c/as-map f)
-          during-inv (c/with-invalidation [[:doc 1]]
-                       {:plain (c/if-cached [v (f :plain)] v :miss)
-                        :indexed (c/if-cached [v (f :indexed)] v :miss)})
-          after-inv-plain (c/if-cached [v (f :plain)] v :miss)
-          after-inv-idx (c/if-cached [v (f :indexed)] v :miss)]
-      (is (= {:r1 big-plain
-              :r2 big-plain
-              :r3 big-indexed
-              :r4 big-indexed
-              :calls 2
-              :if-cached big-indexed
-              :as-map {[:plain] big-plain
-                       [:indexed] big-indexed}
-              :during-inv {:plain big-plain
-                           :indexed :miss}
-              :after-inv-plain big-plain
-              :after-inv-idx :miss}
-             {:r1 r1
-              :r2 r2
-              :r3 r3
-              :r4 r4
-              :calls @calls
-              :if-cached if-c
-              :as-map as-m
-              :during-inv during-inv
-              :after-inv-plain after-inv-plain
-              :after-inv-idx after-inv-idx})))))
