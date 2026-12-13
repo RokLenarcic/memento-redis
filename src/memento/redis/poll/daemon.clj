@@ -20,13 +20,14 @@
   "Time in ms between thread wakeups."
   (MaintenanceWait/positiveLongProperty "memento.redis.daemon_interval" 40))
 
+(defn- require-interval-within! [interval-ms limit-ms property]
+  (when (> interval-ms limit-ms)
+    (throw (IllegalArgumentException.
+             (str "memento.redis.daemon_interval must not exceed one third of " property)))))
+
 (defn- validate-sleep-interval! [interval-ms invalidation-refresh-ms load-marker-fade-sec]
-  (when (> interval-ms invalidation-refresh-ms)
-    (throw (IllegalArgumentException.
-             "memento.redis.daemon_interval must not exceed one third of memento.redis.active_invalidation_fade")))
-  (when (> interval-ms (quot (* 1000 load-marker-fade-sec) 3))
-    (throw (IllegalArgumentException.
-             "memento.redis.daemon_interval must not exceed one third of memento.redis.load_marker_fade"))))
+  (require-interval-within! interval-ms invalidation-refresh-ms "memento.redis.active_invalidation_fade")
+  (require-interval-within! interval-ms (quot (* 1000 load-marker-fade-sec) 3) "memento.redis.load_marker_fade"))
 
 (validate-sleep-interval! sleep-interval sec-index/active-invalidation-refresh-ms loader/load-marker-fade-sec)
 
@@ -61,51 +62,60 @@
       (warn-fn message t)
       nil)))
 
+(defn- handle-sec-index-failure! [warn-fn ^Throwable t]
+  (when (util/fatal-error? t)
+    (throw t))
+  (warn-fn "Error cleaning secondary indexes" t))
+
+(defn- await-finished-sec-index-task! [^Future task warn-fn]
+  (try
+    (.get task)
+    (catch ExecutionException e
+      (handle-sec-index-failure! warn-fn (or (.getCause e) e)))
+    (catch Throwable t
+      (handle-sec-index-failure! warn-fn t))))
+
 (defn- poll-sec-index-task [state ^long current warn-fn]
-  (if-let [^Future task (:sec-index-task state)]
-    (if (.isDone task)
+  (let [^Future task (:sec-index-task state)]
+    (if (and task (.isDone task))
       (do
-        (try
-          (.get task)
-          (catch ExecutionException e
-            (let [cause (or (.getCause e) e)]
-              (when (util/fatal-error? cause)
-                (throw cause))
-              (warn-fn "Error cleaning secondary indexes" cause)))
-          (catch Throwable t
-            (when (util/fatal-error? t)
-              (throw t))
-            (warn-fn "Error cleaning secondary indexes" t)))
+        (await-finished-sec-index-task! task warn-fn)
         (-> state
             (dissoc :sec-index-task)
             (assoc :sec-index current)))
-      state)
-    state))
+      state)))
+
+(defn- opt-long ^long [opts k ^long default]
+  (let [v (get opts k)]
+    (long (if (some? v) v default))))
+
+(defn- opt-fn [opts k default]
+  (or (get opts k) default))
+
+(defn- default-maintain-loads [big-maint?]
+  (loader/maintenance-step loader/maint big-maint?))
+
+(defn- default-maintain-invalidations []
+  (loader/invalidation-maintenance-step loader/maint))
+
+(defn- default-maintain-sec-indexes []
+  (sec-index/maintenance-step sec-index/all-indexes))
+
+(defn- default-refresh-active-invalidations []
+  (sec-index/refresh-active-invalidations!))
 
 (defn- resolve-step-opts [opts]
-  {:now-ns-fn (or (:now-ns-fn opts) now-ns)
-   :big-maint-interval-ms (long (if (some? (:big-maint-interval-ms opts))
-                                  (:big-maint-interval-ms opts)
-                                  big-maint-interval))
+  {:now-ns-fn (opt-fn opts :now-ns-fn now-ns)
+   :big-maint-interval-ms (opt-long opts :big-maint-interval-ms big-maint-interval)
    :active-invalidation-refresh-interval-ms
-   (long (if (some? (:active-invalidation-refresh-interval-ms opts))
-           (:active-invalidation-refresh-interval-ms opts)
-           sec-index/active-invalidation-refresh-ms))
-   :invalidation-poll-interval-ms (long (if (some? (:invalidation-poll-interval-ms opts))
-                                          (:invalidation-poll-interval-ms opts)
-                                          Loader/INVALIDATION_POLL_MS))
-   :sec-index-interval-ms (long (if (some? (:sec-index-interval-ms opts))
-                                  (:sec-index-interval-ms opts)
-                                  sec-index-interval))
-   :warn-fn (or (:warn-fn opts) warn-maintenance)
-   :refresh-active-invalidations-fn (or (:refresh-active-invalidations-fn opts)
-                                        sec-index/refresh-active-invalidations!)
-   :maintain-loads-fn (or (:maintain-loads-fn opts)
-                          #(loader/maintenance-step loader/maint %))
-   :maintain-invalidations-fn (or (:maintain-invalidations-fn opts)
-                                  #(loader/invalidation-maintenance-step loader/maint))
-   :maintain-sec-indexes-fn (or (:maintain-sec-indexes-fn opts)
-                                #(sec-index/maintenance-step sec-index/all-indexes))})
+   (opt-long opts :active-invalidation-refresh-interval-ms sec-index/active-invalidation-refresh-ms)
+   :invalidation-poll-interval-ms (opt-long opts :invalidation-poll-interval-ms Loader/INVALIDATION_POLL_MS)
+   :sec-index-interval-ms (opt-long opts :sec-index-interval-ms sec-index-interval)
+   :warn-fn (opt-fn opts :warn-fn warn-maintenance)
+   :refresh-active-invalidations-fn (opt-fn opts :refresh-active-invalidations-fn default-refresh-active-invalidations)
+   :maintain-loads-fn (opt-fn opts :maintain-loads-fn default-maintain-loads)
+   :maintain-invalidations-fn (opt-fn opts :maintain-invalidations-fn default-maintain-invalidations)
+   :maintain-sec-indexes-fn (opt-fn opts :maintain-sec-indexes-fn default-maintain-sec-indexes)})
 
 (defn perform-step
   "Perform maintenance steps, given a map of monotonic last-run timestamps and
@@ -164,17 +174,23 @@
       (warn-fn "Unexpected error in daemon maintenance step" t)
       action-timestamps)))
 
+(defn- sleep-and-continue? [continue? ^long sleep-ms warn-fn]
+  (when (continue?)
+    (sleep-step! sleep-ms warn-fn)
+    (continue?)))
+
+(defn- run-daemon-loop! [continue? ^long sleep-ms step-fn warn-fn]
+  (loop [action-timestamps {}]
+    (when (sleep-and-continue? continue? sleep-ms warn-fn)
+      (recur (safe-perform-step action-timestamps step-fn warn-fn)))))
+
 (defn- daemon-loop!
   ([] (daemon-loop! (constantly true) nil))
-  ([continue? {:keys [sleep-interval-ms step-fn warn-fn]}]
-   (let [step-fn (or step-fn perform-step)
-         warn-fn (or warn-fn warn-maintenance)]
-     (loop [action-timestamps {}]
-       (when (continue?)
-         (sleep-step! (long (if (some? sleep-interval-ms) sleep-interval-ms sleep-interval))
-                      warn-fn)
-         (when (continue?)
-           (recur (safe-perform-step action-timestamps step-fn warn-fn))))))))
+  ([continue? opts]
+   (run-daemon-loop! continue?
+                     (opt-long opts :sleep-interval-ms sleep-interval)
+                     (opt-fn opts :step-fn perform-step)
+                     (opt-fn opts :warn-fn warn-maintenance))))
 
 (defonce daemon-thread
   (delay

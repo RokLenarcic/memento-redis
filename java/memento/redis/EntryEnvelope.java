@@ -132,43 +132,56 @@ public final class EntryEnvelope {
         };
     }
 
-    private static ByteArrayOutputStream writeValuePrefix(Object value) {
-        Object entryValue = value;
-        IPersistentSet secIds = null;
-        if (value instanceof EntryMeta) {
-            EntryMeta entry = (EntryMeta) value;
-            if (entry.isNoCache()) {
-                throw new IllegalArgumentException("Cannot store a no-cache EntryMeta");
-            }
-            entryValue = entry.getV();
-            secIds = entry.getSecIds();
+    private static EntryMeta requireCacheableMeta(Object value) {
+        if (!(value instanceof EntryMeta)) {
+            return null;
         }
+        EntryMeta entry = (EntryMeta) value;
+        if (entry.isNoCache()) {
+            throw new IllegalArgumentException("Cannot store a no-cache EntryMeta");
+        }
+        return entry;
+    }
+
+    private static ByteArrayOutputStream maybeDeflatePrefix(ByteArrayOutputStream baos, boolean indexed) {
+        int rawPayloadLen = baos.size() - 1;
+        if (rawPayloadLen <= COMPRESS_THRESHOLD) {
+            return baos;
+        }
+        byte[] full = baos.toByteArray();
+        byte[] comp = tryDeflate(full, 1, rawPayloadLen, 4);
+        if (comp == null) {
+            return baos;
+        }
+        ByteArrayOutputStream compBaos = new ByteArrayOutputStream(5 + comp.length + 32);
+        compBaos.write(indexed ? TYPE_INDEXED_DEFLATE : TYPE_PLAIN_DEFLATE);
+        writeIntBE(compBaos, comp.length);
+        compBaos.write(comp, 0, comp.length);
+        return compBaos;
+    }
+
+    private static ByteArrayOutputStream freezeValuePrefix(Object entryValue, IPersistentSet secIds) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+        DataOutputStream dos = new DataOutputStream(baos);
+        if (secIds == null || secIds.count() == 0) {
+            dos.writeByte(TYPE_PLAIN);
+            FREEZE_TO_OUT.invoke(dos, entryValue);
+        } else {
+            dos.writeByte(TYPE_INDEXED);
+            FREEZE_TO_OUT.invoke(dos, secIds);
+            FREEZE_TO_OUT.invoke(dos, entryValue);
+        }
+        dos.flush();
+        return baos;
+    }
+
+    private static ByteArrayOutputStream writeValuePrefix(Object value) {
+        EntryMeta entry = requireCacheableMeta(value);
+        Object entryValue = entry != null ? entry.getV() : value;
+        IPersistentSet secIds = entry != null ? entry.getSecIds() : null;
         boolean indexed = secIds != null && secIds.count() > 0;
         try {
-            ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
-            DataOutputStream dos = new DataOutputStream(baos);
-            if (!indexed) {
-                dos.writeByte(TYPE_PLAIN);
-                FREEZE_TO_OUT.invoke(dos, entryValue);
-            } else {
-                dos.writeByte(TYPE_INDEXED);
-                FREEZE_TO_OUT.invoke(dos, secIds);
-                FREEZE_TO_OUT.invoke(dos, entryValue);
-            }
-            dos.flush();
-            int rawPayloadLen = baos.size() - 1;
-            if (rawPayloadLen > COMPRESS_THRESHOLD) {
-                byte[] full = baos.toByteArray();
-                byte[] comp = tryDeflate(full, 1, rawPayloadLen, 4);
-                if (comp != null) {
-                    ByteArrayOutputStream compBaos = new ByteArrayOutputStream(5 + comp.length + 32);
-                    compBaos.write(indexed ? TYPE_INDEXED_DEFLATE : TYPE_PLAIN_DEFLATE);
-                    writeIntBE(compBaos, comp.length);
-                    compBaos.write(comp, 0, comp.length);
-                    return compBaos;
-                }
-            }
-            return baos;
+            return maybeDeflatePrefix(freezeValuePrefix(entryValue, secIds), indexed);
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
@@ -286,6 +299,34 @@ public final class EntryEnvelope {
         return null;
     }
 
+    private static int deflatedLength(byte[] env) {
+        if (env.length < 5) {
+            return -1;
+        }
+        int compLen = readIntBE(env, 1);
+        return (compLen < 0 || compLen > env.length - 5) ? -1 : compLen;
+    }
+
+    private static Object readDeflatedValue(byte[] env, int compLen, boolean indexed, boolean unwrap) {
+        Inflater inflater = new Inflater(true);
+        try (InflaterInputStream iis = newRawInflaterStream(env, 5, compLen, inflater);
+             DataInputStream dis = new DataInputStream(iis)) {
+            return unwrap ? thawUnwrappedValue(indexed, dis) : thawValue(indexed, dis);
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        } finally {
+            inflater.end();
+        }
+    }
+
+    private static boolean isRawEnvelopeTag(byte tag) {
+        return tag == TYPE_PLAIN || tag == TYPE_INDEXED;
+    }
+
+    private static boolean isDeflatedEnvelopeTag(byte tag) {
+        return tag == TYPE_PLAIN_DEFLATE || tag == TYPE_INDEXED_DEFLATE;
+    }
+
     /**
      * Decode an envelope byte array. Pure: no side effects, no callbacks.
      *   0x01 / 0x04 plain             → value (cached nil is wrapped as EntryMeta)
@@ -304,28 +345,13 @@ public final class EntryEnvelope {
             return EntryMeta.absent;
         }
         byte tag = env[0];
-        if (tag == TYPE_PLAIN || tag == TYPE_INDEXED) {
-            ByteArrayInputStream bais = new ByteArrayInputStream(env, 1, env.length - 1);
-            DataInputStream dis = new DataInputStream(bais);
+        if (isRawEnvelopeTag(tag)) {
+            DataInputStream dis = new DataInputStream(new ByteArrayInputStream(env, 1, env.length - 1));
             return thawValue(tag == TYPE_INDEXED, dis);
         }
-        if (tag == TYPE_PLAIN_DEFLATE || tag == TYPE_INDEXED_DEFLATE) {
-            if (env.length < 5) {
-                return EntryMeta.absent;
-            }
-            int compLen = readIntBE(env, 1);
-            if (compLen < 0 || compLen > env.length - 5) {
-                return EntryMeta.absent;
-            }
-            Inflater inflater = new Inflater(true);
-            try (InflaterInputStream iis = newRawInflaterStream(env, 5, compLen, inflater);
-                 DataInputStream dis = new DataInputStream(iis)) {
-                return thawValue(tag == TYPE_INDEXED_DEFLATE, dis);
-            } catch (IOException e) {
-                throw new RuntimeException(e);
-            } finally {
-                inflater.end();
-            }
+        if (isDeflatedEnvelopeTag(tag)) {
+            int compLen = deflatedLength(env);
+            return compLen < 0 ? EntryMeta.absent : readDeflatedValue(env, compLen, tag == TYPE_INDEXED_DEFLATE, false);
         }
         return EntryMeta.absent;
     }
@@ -355,33 +381,16 @@ public final class EntryEnvelope {
         }
         byte[] env = (byte[]) raw;
         byte tag = env[0];
-        Object value;
-        int metaOff;
-        if (tag == TYPE_PLAIN || tag == TYPE_INDEXED) {
+        if (isRawEnvelopeTag(tag)) {
             ByteArrayInputStream bais = new ByteArrayInputStream(env, 1, env.length - 1);
-            DataInputStream dis = new DataInputStream(bais);
-            value = thawUnwrappedValue(tag == TYPE_INDEXED, dis);
-            metaOff = env.length - bais.available();
-        } else {
-            if (env.length < 5) {
-                return null;
-            }
-            int compLen = readIntBE(env, 1);
-            if (compLen < 0 || compLen > env.length - 5) {
-                return null;
-            }
-            Inflater inflater = new Inflater(true);
-            try (InflaterInputStream iis = newRawInflaterStream(env, 5, compLen, inflater);
-                 DataInputStream dis = new DataInputStream(iis)) {
-                value = thawUnwrappedValue(tag == TYPE_INDEXED_DEFLATE, dis);
-            } catch (IOException e) {
-                throw new RuntimeException(e);
-            } finally {
-                inflater.end();
-            }
-            metaOff = 5 + compLen;
+            Object value = thawUnwrappedValue(tag == TYPE_INDEXED, new DataInputStream(bais));
+            return PersistentVector.create(readKeyMeta(env, env.length - bais.available()), value);
         }
-        Object keyMeta = readKeyMeta(env, metaOff);
-        return PersistentVector.create(keyMeta, value);
+        int compLen = deflatedLength(env);
+        if (compLen < 0) {
+            return null;
+        }
+        Object value = readDeflatedValue(env, compLen, tag == TYPE_INDEXED_DEFLATE, true);
+        return PersistentVector.create(readKeyMeta(env, 5 + compLen), value);
     }
 }

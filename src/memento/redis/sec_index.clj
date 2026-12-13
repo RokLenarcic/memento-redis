@@ -40,13 +40,16 @@
   [:uri :username :password :timeout :timeout-ms
    :conn-timeout-ms :read-timeout-ms :ssl-fn :conn-setup-fn :instrument])
 
+(defn- conn-map-with-valid-spec? [conn]
+  (when (map? conn)
+    (let [spec (:spec conn)]
+      (or (nil? spec) (map? spec)))))
+
 (defn conn-target
   "Derives a stable Redis database identity from a Carmine connection map,
    ignoring pool instances/options, credentials, timeouts, and instrumentation."
   [conn]
-  (if (and (map? conn)
-           (let [spec (:spec conn)]
-             (or (nil? spec) (map? spec))))
+  (if (conn-map-with-valid-spec? conn)
     (let [spec (car-conns/conn-spec (:spec conn))
           host (:host spec)
           port (:port spec)
@@ -100,7 +103,7 @@
     (catch Throwable cleanup
       (record-failure! failures cleanup))))
 
-(defn- finalize-domain! [failures ids token invalidate? domain]
+(defn- finalize-domain! [failures domain {:keys [ids token invalidate?]}]
   (try
     (finalize-domain-invalidation! domain ids token invalidate?)
     (catch Throwable failure
@@ -180,20 +183,27 @@
     (ifn? source) (source)
     :else nil))
 
+(defn- matching-open-conn? [target candidate]
+  (and (some? candidate)
+       (not (closed-pool? candidate))
+       (= target (conn-target candidate))))
+
+(defn- try-resolve-source [source]
+  (try
+    (resolve-source source)
+    (catch Throwable t
+      (when (util/fatal-error? t)
+        (throw t))
+      nil)))
+
+(defn- resolve-replacement-ref [target ^WeakReference ref]
+  (when-let [source (.get ref)]
+    (let [candidate (try-resolve-source source)]
+      (when (matching-open-conn? target candidate)
+        candidate))))
+
 (defn- find-replacement-conn [target sources]
-  (some (fn [^WeakReference ref]
-          (when-let [source (.get ref)]
-            (try
-              (let [candidate (resolve-source source)]
-                (when (and (some? candidate)
-                           (not (closed-pool? candidate))
-                           (= target (conn-target candidate)))
-                  candidate))
-              (catch Throwable t
-                (when (util/fatal-error? t)
-                  (throw t))
-                nil))))
-        sources))
+  (some #(resolve-replacement-ref target %) sources))
 
 (defn- resolve-domain-conn! [dk {:keys [conn sources]}]
   (if-not (closed-pool? conn)
@@ -241,35 +251,45 @@
               (.addSuppressed failure cleanup))))
         (throw failure)))))
 
+(defn- prefer-open-conn [existing candidate]
+  (if (and existing (closed-pool? candidate) (not (closed-pool? existing)))
+    existing
+    candidate))
+
+(defn- domain-up-to-date? [existing conn conn-source]
+  (and existing
+       (= (:conn existing) conn)
+       (or (nil? conn-source)
+           (has-source? (:sources existing) conn-source))))
+
+(defn- update-registered-domain! [dk current {:keys [conn keygen conn-source]}]
+  (let [new-conn (prefer-open-conn (:conn current) conn)
+        updated {:conn new-conn
+                 :keygen keygen
+                 :sources (add-source (:sources current) conn-source)}]
+    (.put all-domains dk updated)
+    (when (and (not= new-conn (:conn current))
+               (.containsKey all-indexes dk))
+      (.put all-indexes dk new-conn))))
+
+(defn- register-domain-locked! [dk conn keygen conn-source]
+  (if-let [current (.get all-domains dk)]
+    (update-registered-domain! dk current {:conn conn :keygen keygen :conn-source conn-source})
+    (let [domain [conn keygen]]
+      (register-domain-during-invalidations! dk domain)
+      (.put all-domains dk {:conn conn
+                            :keygen keygen
+                            :sources (add-source nil conn-source)}))))
+
 (defn register-domain!
   ([conn keygen]
    (register-domain! conn keygen nil))
   ([conn keygen conn-source]
    (when (some? conn)
-     (let [dk (domain-key conn keygen)
-           existing (.get all-domains dk)]
-       (when-not (and existing
-                      (= (:conn existing) conn)
-                      (or (nil? conn-source)
-                          (has-source? (:sources existing) conn-source)))
+     (let [dk (domain-key conn keygen)]
+       (when-not (domain-up-to-date? (.get all-domains dk) conn conn-source)
          (locking all-domains
-           (if-let [current (.get all-domains dk)]
-             (let [new-conn (if (and (closed-pool? conn)
-                                     (not (closed-pool? (:conn current))))
-                              (:conn current)
-                              conn)
-                   updated {:conn new-conn
-                            :keygen keygen
-                            :sources (add-source (:sources current) conn-source)}]
-               (.put all-domains dk updated)
-               (when (and (not= new-conn (:conn current))
-                          (.containsKey all-indexes dk))
-                 (.put all-indexes dk new-conn)))
-             (let [domain [conn keygen]]
-               (register-domain-during-invalidations! dk domain)
-               (.put all-domains dk {:conn conn
-                                     :keygen keygen
-                                     :sources (add-source nil conn-source)})))))))
+           (register-domain-locked! dk conn keygen conn-source)))))
    nil))
 
 (defn register-index! [conn indexes-key]
@@ -278,10 +298,32 @@
       (.compute all-indexes dk
         (reify BiFunction
           (apply [_ _ existing]
-            (if (and existing (closed-pool? conn) (not (closed-pool? existing)))
-              existing
-              conn))))))
+            (prefer-open-conn existing conn))))))
   nil)
+
+(defn- remove-target-keys! [^ConcurrentHashMap m target]
+  (let [matching (into [] (filter #(= target (first %))) (enumeration-seq (.keys m)))]
+    (reduce (fn [acc dk] (or (some? (.remove m dk)) acc)) false matching)))
+
+(defn- remove-target-from-active-entry [target entry]
+  (update entry :domains
+          (fn [domains]
+            (reduce-kv (fn [m dk dom]
+                         (if (= target (first dk)) m (assoc m dk dom)))
+                       {} domains))))
+
+(defn- prune-active-invalidations! [target]
+  (let [active-removed? (boolean
+                          (some (fn [[_ {:keys [domains]}]]
+                                  (some #(= target (first %)) (keys domains)))
+                                @active-invalidations))]
+    (when active-removed?
+      (swap! active-invalidations
+             (fn [active]
+               (reduce-kv (fn [acc token entry]
+                            (assoc acc token (remove-target-from-active-entry target entry)))
+                          {} active))))
+    active-removed?))
 
 (defn retire-conn!
   "Removes all registered secondary-index invalidation and cleanup entries
@@ -292,39 +334,33 @@
     false
     (let [target (conn-target conn)]
       (locking all-domains
-        (let [matching-domain-keys (into []
-                                         (filter #(= target (first %)))
-                                         (enumeration-seq (.keys all-domains)))
-              matching-index-keys (into []
-                                        (filter #(= target (first %)))
-                                        (enumeration-seq (.keys all-indexes)))
-              domains-removed? (reduce (fn [acc dk]
-                                         (or (some? (.remove all-domains dk)) acc))
-                                       false matching-domain-keys)
-              indexes-removed? (reduce (fn [acc dk]
-                                         (or (some? (.remove all-indexes dk)) acc))
-                                       false matching-index-keys)
-              active-removed? (boolean
-                                (some (fn [[_ {:keys [domains]}]]
-                                        (some #(= target (first %)) (keys domains)))
-                                      @active-invalidations))
+        (let [domains-removed? (remove-target-keys! all-domains target)
+              indexes-removed? (remove-target-keys! all-indexes target)
+              active-removed? (prune-active-invalidations! target)
               removed? (or domains-removed? indexes-removed? active-removed?)]
-          (when active-removed?
-            (swap! active-invalidations
-                   (fn [active]
-                     (reduce-kv
-                       (fn [acc token {:keys [domains] :as entry}]
-                         (let [kept (reduce-kv
-                                      (fn [m dk dom]
-                                        (if (= target (first dk))
-                                          m
-                                          (assoc m dk dom)))
-                                      {} domains)]
-                           (assoc acc token (assoc entry :domains kept))))
-                       {} active))))
           (when removed?
             (.incrementAndGet retirement-epoch))
           removed?)))))
+
+(defn- start-domain-entry! [token ids started map-entry]
+  (let [^Map$Entry e map-entry
+        dk (.getKey e)
+        entry (.getValue e)
+        domain [(resolve-domain-conn! dk entry) (:keygen entry)]]
+    (start-domain-invalidation! domain ids token)
+    (swap! started conj [dk domain])
+    (swap! active-invalidations assoc-in [token :domains dk] domain)
+    (refresh-domain-invalidation! domain token)))
+
+(defn- rollback-started-invalidation! [token ids started t]
+  (let [failures (doto (ArrayList.) (.add t))
+        spec {:ids ids :token token :invalidate? false}]
+    (doseq [[dk domain] started]
+      (finalize-domain! failures (current-domain dk domain) spec))
+    ;; Finalization advances the epoch conservatively so any load overlapping
+    ;; this partially-started invalidation retries instead of publishing stale data.
+    (swap! active-invalidations dissoc token)
+    (throw-failures! failures)))
 
 (defn start-invalidation! [ids]
   (when-let [ids (seq ids)]
@@ -334,34 +370,20 @@
               started (atom [])]
           (swap! active-invalidations assoc token {:ids ids :domains {}})
           (try
-            (doseq [^Map$Entry e entries]
-              (let [dk (.getKey e)
-                    entry (.getValue e)
-                    domain [(resolve-domain-conn! dk entry) (:keygen entry)]]
-                (start-domain-invalidation! domain ids token)
-                (swap! started conj [dk domain])
-                (swap! active-invalidations assoc-in [token :domains dk] domain)
-                (refresh-domain-invalidation! domain token)))
+            (doseq [e entries]
+              (start-domain-entry! token ids started e))
             {:token token}
             (catch Throwable t
-              (let [failures (doto (ArrayList.) (.add t))]
-                (doseq [[dk domain] @started]
-                  (try
-                    (finalize-domain-invalidation! (current-domain dk domain) ids token false)
-                    (catch Throwable cleanup
-                      (record-failure! failures cleanup))))
-                ;; Finalization advances the epoch conservatively so any load overlapping
-                ;; this partially-started invalidation retries instead of publishing stale data.
-                (swap! active-invalidations dissoc token)
-                (throw-failures! failures)))))))))
+              (rollback-started-invalidation! token ids @started t))))))))
 
 (defn finalize-invalidation! [{:keys [token]} invalidate?]
   (locking all-domains
     (when-let [{:keys [ids domains]} (get @active-invalidations token)]
-      (let [failures (ArrayList.)]
+      (let [failures (ArrayList.)
+            spec {:ids ids :token token :invalidate? invalidate?}]
         (try
           (doseq [[dk fallback] domains]
-            (finalize-domain! failures ids token invalidate? (current-domain dk fallback)))
+            (finalize-domain! failures (current-domain dk fallback) spec))
           (throw-first-failure! failures)
           (finally
             ;; Failed cleanup records are no longer refreshed and expire by lease.

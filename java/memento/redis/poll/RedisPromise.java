@@ -97,9 +97,13 @@ public final class RedisPromise {
         return current == EntryMeta.absent || current instanceof Aborted;
     }
 
+    private static boolean canInterrupt(Thread thread, boolean allowSelfInterrupt) {
+        return thread != null && (allowSelfInterrupt || thread != Thread.currentThread());
+    }
+
     void interruptOwner(boolean allowSelfInterrupt) {
         Thread thread = owner;
-        if (thread != null && (allowSelfInterrupt || thread != Thread.currentThread())
+        if (canInterrupt(thread, allowSelfInterrupt)
                 && STATE.compareAndSet(this, AVAILABLE, INTERRUPTING)) {
             int nextState = COMPLETE;
             try {

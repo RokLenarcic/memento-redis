@@ -90,17 +90,22 @@
    :clojure {:header (int (bit-or 0x10 format-version)) :eb-opts (eb/options {:numbers :clojure})}
    :strict  {:header (int (bit-or 0x20 format-version)) :eb-opts (eb/options {:numbers :strict})}})
 
+(defn- validate-keygen-opt-key! [opts k]
+  (when-not (= k :numbers)
+    (throw (ex-info "Wrong configuration key: unknown keygen option"
+                    {:key k
+                     :val (get opts k)
+                     :supported #{:numbers}}))))
+
+(defn- validate-keygen-opts-map! [opts]
+  (when-not (map? opts)
+    (throw (ex-info "Wrong configuration key: keygen options must be a map or nil"
+                    {:val opts})))
+  (run! #(validate-keygen-opt-key! opts %) (keys opts)))
+
 (defn- parse-keygen-opts [opts]
   (when (some? opts)
-    (when-not (map? opts)
-      (throw (ex-info "Wrong configuration key: keygen options must be a map or nil"
-                      {:val opts})))
-    (doseq [k (keys opts)]
-      (when-not (= k :numbers)
-        (throw (ex-info "Wrong configuration key: unknown keygen option"
-                        {:key k
-                         :val (get opts k)
-                         :supported #{:numbers}})))))
+    (validate-keygen-opts-map! opts))
   (let [numbers (if (and (map? opts) (contains? opts :numbers))
                   (:numbers opts)
                   :value)]

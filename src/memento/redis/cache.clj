@@ -13,6 +13,17 @@
            (memento.redis EntryEnvelope)
            (memento.redis.poll Loader)))
 
+(defn- read-as-map [conn wildcard-key key-pred meta->key]
+  (if-let [c (conn)]
+    (util/kv-by-pattern-raw
+      c
+      wildcard-key
+      key-pred
+      (fn [k raw]
+        (when-let [[key-meta val] (EntryEnvelope/readAsMapEntry raw)]
+          [(if (some? key-meta) (meta->key key-meta) (keys/normalize-key k)) val])))
+    {}))
+
 (defrecord RedisCache [conf fns cname ^Loader lookup]
   ICache
   (conf [this] conf)
@@ -72,26 +83,16 @@
     this)
   (asMap [this]
     (let [{:keys [conn keygen]} fns]
-      (if-let [c (conn)]
-        (util/kv-by-pattern-raw
-          c
-          (keys/cache-wildcard-key keygen cname)
-          (keys/entry-key-pred keygen cname)
-          (fn [k raw]
-            (when-let [[key-meta val] (EntryEnvelope/readAsMapEntry raw)]
-              [(if (some? key-meta) key-meta (keys/normalize-key k)) val])))
-        {})))
+      (read-as-map conn
+                   (keys/cache-wildcard-key keygen cname)
+                   (keys/entry-key-pred keygen cname)
+                   identity)))
   (asMap [this segment]
     (let [{:keys [conn keygen]} fns]
-      (if-let [c (conn)]
-        (util/kv-by-pattern-raw
-          c
-          (keys/segment-wildcard-key keygen cname segment)
-          (keys/segment-key-pred keygen cname segment)
-          (fn [k raw]
-            (when-let [[key-meta val] (EntryEnvelope/readAsMapEntry raw)]
-              [(if (some? key-meta) (second key-meta) (keys/normalize-key k)) val])))
-        {}))))
+      (read-as-map conn
+                   (keys/segment-wildcard-key keygen cname segment)
+                   (keys/segment-key-pred keygen cname segment)
+                   second))))
 
 (defn conf-cache-name [conf]
   (:memento.redis/name conf ""))
@@ -116,25 +117,28 @@
                             {:key :memento.redis/conn
                              :val c})))))
 
+(defn- validate-custom-keygen [kg]
+  (when-not (satisfies? keys/KeysGenerator kg)
+    (throw (ex-info "Wrong configuration key: Keygen value is not one of the supported types"
+                    {:key :memento.redis/keygen
+                     :val kg})))
+  kg)
+
+(defn- validate-supported-opt [v k supported label]
+  (when-not (contains? supported v)
+    (throw (ex-info (str "Wrong configuration key: unknown " label)
+                    {:key k
+                     :val v
+                     :supported supported})))
+  v)
+
 (defn conf-keygen [conf]
   (if-let [kg (:memento.redis/keygen conf)]
-    (if (satisfies? keys/KeysGenerator kg)
-      kg
-      (throw (ex-info "Wrong configuration key: Keygen value is not one of the supported types"
-                      {:key :memento.redis/keygen
-                       :val kg})))
-    (let [anon-key (:memento.redis/anon-key conf :stringify)
-          numbers (:memento.redis/numbers conf :value)]
-      (when-not (contains? supported-anon-keys anon-key)
-        (throw (ex-info "Wrong configuration key: unknown anon-key strategy"
-                        {:key :memento.redis/anon-key
-                         :val anon-key
-                         :supported supported-anon-keys})))
-      (when-not (contains? keys/numbers-policies numbers)
-        (throw (ex-info "Wrong configuration key: unknown numbers policy"
-                        {:key :memento.redis/numbers
-                         :val numbers
-                         :supported keys/numbers-policies})))
+    (validate-custom-keygen kg)
+    (let [anon-key (validate-supported-opt (:memento.redis/anon-key conf :stringify)
+                                           :memento.redis/anon-key supported-anon-keys "anon-key strategy")
+          numbers (validate-supported-opt (:memento.redis/numbers conf :value)
+                                          :memento.redis/numbers keys/numbers-policies "numbers policy")]
       (get default-keygens [anon-key numbers]))))
 
 (defn conf-args-key-fn [conf]
@@ -190,9 +194,12 @@
                     {:key mc/size<
                      :val (mc/size< conf)}))))
 
+(defn- has-ttl-conf? [conf]
+  (or (mc/ttl conf) (:memento.redis/ttl-fn conf)))
+
 (defn assert-not-both-fade-ttl
   [conf]
-  (when (and (mc/fade conf) (or (mc/ttl conf) (:memento.redis/ttl-fn conf)))
+  (when (and (mc/fade conf) (has-ttl-conf? conf))
     (throw (ex-info "Wrong configuration key combination: Fade cannot be combined with TTL or ttl-fn."
                     {:key (vec (filter conf [mc/fade mc/ttl :memento.redis/ttl-fn]))
                      :val (select-keys conf [mc/fade mc/ttl :memento.redis/ttl-fn])}))))

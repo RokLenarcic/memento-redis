@@ -12,13 +12,24 @@
       (instance? ThreadDeath t)
       (instance? LinkageError t)))
 
+(defn- add-suppressed-failures! [^Throwable primary failures]
+  (doseq [^Throwable other failures]
+    (when-not (identical? primary other)
+      (.addSuppressed primary other))))
+
 (defn throw-failures! [^ArrayList failures]
   (when-let [^Throwable failure (or (some #(when (fatal-error? %) %) failures)
                                     (first failures))]
-    (doseq [^Throwable other failures]
-      (when-not (identical? failure other)
-        (.addSuppressed failure other)))
+    (add-suppressed-failures! failure failures)
     (throw failure)))
+
+(defn- await-job! [job ^ArrayList results ^ArrayList failures]
+  (try
+    (.add results (deref job))
+    (catch ExecutionException e
+      (.add failures (or (.getCause e) e)))
+    (catch Throwable t
+      (.add failures t))))
 
 (defn run-parallel!
   "Runs f on each item in items, executing the first on the current thread and
@@ -34,13 +45,7 @@
         (.add results (f first-item))
         (catch Throwable t
           (.add failures t)))
-      (doseq [job jobs]
-        (try
-          (.add results (deref job))
-          (catch ExecutionException e
-            (.add failures (or (.getCause e) e)))
-          (catch Throwable t
-            (.add failures t))))
+      (run! #(await-job! % results failures) jobs)
       (throw-failures! failures)
       (vec results))))
 
