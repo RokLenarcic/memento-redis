@@ -28,10 +28,10 @@
   Clojure values produce identical bytes with no delimiter ambiguity.
 
   Variable tails (`args-key`, `secondary-id`) are prefixed with a 1-byte mode
-  tag (`0x00` raw Equibytes, `0x01` LZ4-compressed Equibytes with a 4-byte
-  big-endian uncompressed length header). Tails exceeding 8 KB are automatically
-  LZ4-compressed when compression shrinks them, without altering the
-  uncompressed prefix that Redis `SCAN MATCH` matches against.
+  tag (`0x00` raw Equibytes, `0x01` 32-byte SHA-256 digest of Equibytes). Tails
+  exceeding 128 bytes are streamed directly into SHA-256 and replaced with
+  `[0x01][32-byte SHA-256]`, without altering the uncompressed prefix that Redis
+  `SCAN MATCH` matches against.
 
   ### Key Kinds
 
@@ -58,13 +58,12 @@
   (:require [equibytes.core :as eb]
             [taoensso.carmine :as car]
             [taoensso.carmine.protocol :as p])
-  (:import (io.airlift.compress.lz4 Lz4Compressor)
-           (java.io ByteArrayOutputStream)
+  (:import (java.io ByteArrayOutputStream)
            (java.nio ByteBuffer)
            (java.security MessageDigest)
            (java.util Arrays)
-           (java.util.function Supplier)
-           (memento.base Segment)))
+           (memento.base Segment)
+           (memento.redis TailOutputStream)))
 
 (defn digest
   ([dig-name o]
@@ -120,49 +119,17 @@
 (def ^:private ^:const kind-sec-index-id (int 7))
 (def ^:private ^:const kind-entry-sec-index (int 8))
 
-(def ^:private ^:const tail-raw (int 0))
-(def ^:private ^:const tail-lz4 (int 1))
-(def ^:private ^:const lz4-threshold-bytes (int 8192))
-
-(def ^:private ^ThreadLocal tl-lz4-compressor
-  (ThreadLocal/withInitial
-    (reify Supplier
-      (get [_] (Lz4Compressor.)))))
-
 (defn finish-with-tail!
   "Writes x canonically into out prefixed with a 1-byte tail mode tag (0x00 raw,
-  0x01 LZ4) and returns the complete byte[]. When the encoded tail exceeds 8 KB
-  and LZ4 compression (with a 4-byte big-endian uncompressed length header)
-  shrinks it, replaces only the tail with [0x01][len-be32][lz4-bytes] while
-  leaving any leading prefix bytes in out untouched."
+  0x01 SHA-256) and returns the complete byte[]. When the encoded tail exceeds
+  128 bytes, streams the tail into SHA-256 and replaces only the tail with
+  [0x01][32-byte SHA-256] while leaving any leading prefix bytes in out untouched."
   (^bytes [^ByteArrayOutputStream out x]
    (finish-with-tail! out x nil))
   (^bytes [^ByteArrayOutputStream out x eb-opts]
-   (let [mode-pos (.size out)]
-     (.write out tail-raw)
-     (let [tail-start (.size out)]
-       (eb/write-to out x eb-opts)
-       (let [full (.toByteArray out)
-             tail-len (- (alength full) tail-start)]
-         (if (> tail-len lz4-threshold-bytes)
-           (let [^Lz4Compressor compressor (.get tl-lz4-compressor)
-                 max-len (.maxCompressedLength compressor tail-len)
-                 comp-buf (byte-array (+ tail-start 4 max-len))
-                 comp-len (.compress compressor full tail-start tail-len comp-buf (+ tail-start 4) max-len)]
-             (if (< (+ 4 comp-len) tail-len)
-               (do
-                 (System/arraycopy full 0 comp-buf 0 mode-pos)
-                 (aset comp-buf mode-pos (byte tail-lz4))
-                 (aset comp-buf tail-start (unchecked-byte (unsigned-bit-shift-right tail-len 24)))
-                 (aset comp-buf (+ tail-start 1) (unchecked-byte (unsigned-bit-shift-right tail-len 16)))
-                 (aset comp-buf (+ tail-start 2) (unchecked-byte (unsigned-bit-shift-right tail-len 8)))
-                 (aset comp-buf (+ tail-start 3) (unchecked-byte tail-len))
-                 (let [total (+ tail-start 4 comp-len)]
-                   (if (== total (alength comp-buf))
-                     comp-buf
-                     (Arrays/copyOf comp-buf total))))
-               full))
-           full))))))
+   (let [tail-out (TailOutputStream. out)]
+     (eb/write-to tail-out x eb-opts)
+     (.finish tail-out))))
 
 (deftype ByteKey [^bytes wire ^int hash-code]
   Object

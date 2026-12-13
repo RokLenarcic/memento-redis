@@ -58,8 +58,9 @@
   Use with `:memento.core/key-fn` to hash very large arguments into compact
   fixed-size key tails (pass matching options such as
   `#(mr/sha256 % {:numbers :clojure})` when using a non-default `mr/numbers`
-  policy). Note that default entry keys already apply LZ4 compression
-  automatically on tails over 8 KB."
+  policy). Note that default entry keys already SHA-256 hash tails over 128
+  bytes automatically; hashing in `mc/key-fn` additionally avoids storing the
+  full argument structure in trailing `as-map` value metadata."
   ([o]
    (keys/digest :sha-256 o))
   ([o opts]
@@ -77,8 +78,9 @@
   Use with `:memento.core/key-fn` to hash very large arguments into compact
   fixed-size key tails (pass matching options such as
   `#(mr/sha1 % {:numbers :clojure})` when using a non-default `mr/numbers`
-  policy). Note that default entry keys already apply LZ4 compression
-  automatically on tails over 8 KB."
+  policy). Note that default entry keys already SHA-256 hash tails over 128
+  bytes automatically; hashing in `mc/key-fn` additionally avoids storing the
+  full argument structure in trailing `as-map` value metadata."
   ([o]
    (keys/digest :sha1 o))
   ([o opts]

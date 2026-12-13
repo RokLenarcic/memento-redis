@@ -17,7 +17,7 @@ if ret then
   if first_byte ~= 0x03 then
     -- Earlier versions wrote indexed loads as plain envelopes, with IDs only in
     -- the reverse index. Tell callers that the value cannot be promoted to another tier.
-    local indexed = (first_byte == 0x02)
+    local indexed = (first_byte == 0x02 or first_byte == 0x05)
     if first_byte == 0x01 then
       legacy_indexed = redis.call('hexists', _:entry-indexes-key, entry_field)
       indexed = (legacy_indexed == 1)

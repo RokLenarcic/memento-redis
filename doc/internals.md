@@ -26,14 +26,14 @@ payload = [header] [equibytes(prefix)] [kind] ...
 - Leading `0x00 0x3C` makes Carmine decode `SCAN`, `KEYS`, `SMEMBERS`, and `HKEYS` replies back as exact `byte[]` payloads (with the 2-byte marker stripped) while leaving custom `String`-based `KeysGenerator` implementations unaffected.
 - Leading payload byte `header` encodes the format version (`0x01`) in the low nibble and the Equibytes `:numbers` policy in the high nibble: `0x01` (`:value`, default), `0x11` (`:clojure`), and `0x21` (`:strict`). This separates entry keyspaces and secondary-index domains across `:numbers` policies and guarantees payloads never start with `"NPY"`, avoiding Carmine's legacy Nippy header probe.
 
-### Equibytes Encoding and LZ4 Tails
+### Equibytes Encoding and SHA-256 Tails
 
 Key components are encoded with [Equibytes](https://github.com/RokLenarcic/equibytes) (`equibytes.core/write-to`), which produces a compact, strictly prefix-free, one-way canonical byte representation:
 
 - Numeric equivalence is controlled by Equibytes' `:numbers` policy (configured via `:memento.redis/numbers` or the optional `opts` map on `default-keys-generator`): `:value` (default, transitive `==` via reduced rationals), `:clojure` (Clojure `=` numeric categories), or `:strict` (concrete JVM numeric types and `BigDecimal` scale).
 - Sequential collections share one tag; unordered maps and sets are sorted by canonical element/entry bytes; records preserve class identity; `IObj` metadata is ignored.
 
-Prefix fields (`prefix`, `cache-name`, `segment-id`, `token`) are written uncompressed so prefix matching works directly on wire bytes. Variable tails (`args-key`, `secondary-id`) are preceded by a 1-byte mode tag (`0x00` raw Equibytes, `0x01` LZ4-compressed Equibytes with a 4-byte big-endian uncompressed length header). Tails exceeding 8 KB are compressed with `io.airlift.compress.lz4.Lz4Compressor` whenever compression shrinks them, leaving the uncompressed prefix intact for `SCAN MATCH` globs (which escape `*`, `?`, `[`, and `\` across all prefix bytes before appending `*`).
+Prefix fields (`prefix`, `cache-name`, `segment-id`, `token`) are written uncompressed so prefix matching works directly on wire bytes. Variable tails (`args-key`, `secondary-id`) are preceded by a 1-byte mode tag (`0x00` raw Equibytes, `0x01` 32-byte SHA-256 digest of Equibytes). Tails exceeding 128 bytes spill over in streaming fashion (`memento.redis.TailOutputStream`) into SHA-256, leaving the uncompressed prefix intact for `SCAN MATCH` globs (which escape `*`, `?`, `[`, and `\` across all prefix bytes before appending `*`).
 
 ### Redis Key Kinds and Structures
 
@@ -78,12 +78,14 @@ Every value stored under an `entry-key` begins with a single discriminator byte 
 
 | Byte | Shape | Wire Layout |
 | :--- | :--- | :--- |
-| `0x01` | Plain entry | `[0x01][nippy(value)][optional nippy/freeze([segment-id args-key])]` |
-| `0x02` | Indexed entry | `[0x02][nippy(secIds)][nippy(value)][optional nippy/freeze([segment-id args-key])]` |
+| `0x01` | Plain entry | `[0x01][nippy(value)][optional keyMeta]` |
+| `0x02` | Indexed entry | `[0x02][nippy(secIds)][nippy(value)][optional keyMeta]` |
 | `0x03` | Load marker | `[0x03][16-byte big-endian UUID]` (17 bytes total) |
+| `0x04` | Deflated plain entry | `[0x04][4B compLen][raw-deflate(nippy(value))][optional keyMeta]` |
+| `0x05` | Deflated indexed entry | `[0x05][4B compLen][raw-deflate(nippy(secIds) + nippy(value))][optional keyMeta]` |
 
-- `EntryMeta` wrappers are unwrapped at serialization time (`EntryEnvelope.writeEnvelope`): plain entries serialize the value, indexed entries serialize the secondary-ID set followed by the value, and `do-not-cache` results are never written to Redis.
-- Because Equibytes keys are one-way, cache writes append `[segment-id args-key]` frozen via `nippy/freeze` (automatically LZ4-compressed when over 8 KB) at the end of the envelope so `as-map` can recover segment IDs and projected argument keys without reversible Redis keys. Hot-path reads (`EntryEnvelope.readEnvelope`) stop immediately after decoding `value` and never read the trailing metadata. If `[segment-id args-key]` contains a type Nippy cannot freeze, the trailing metadata is omitted and `as-map` falls back to the Redis key.
+- `EntryMeta` wrappers are unwrapped at serialization time (`EntryEnvelope.writeEnvelope`): plain entries serialize the value, indexed entries serialize the secondary-ID set followed by the value, and `do-not-cache` results are never written to Redis. Value payloads exceeding 2 KB are automatically compressed with raw DEFLATE (`Deflater.BEST_SPEED`, `nowrap=true`) into `0x04`/`0x05` whenever compression shrinks the total framed payload.
+- Because Equibytes keys are one-way, cache writes append `[segment-id args-key]` serialized via `nippy/freeze-to-out!` prefixed with a 1-byte mode tag (`0x00` raw, `0x01` raw DEFLATE when over 2 KB and smaller) at the end of the envelope so `as-map` can recover segment IDs and projected argument keys without reversible Redis keys. Hot-path reads (`EntryEnvelope.readEnvelope`) stop immediately after decoding `value` and never read the trailing metadata. If `[segment-id args-key]` contains a type Nippy cannot freeze, the trailing metadata is omitted and `as-map` falls back to the Redis key.
 - Stored indexed envelopes do not carry a write epoch; epochs validate in-flight completions only, while secondary-index deletion removes already-stored entries.
 - **Legacy plain-indexed entries:** Versions prior to 3.0.40 wrote indexed entries with `0x01` envelopes and recorded secondary IDs only in `entry_indexes_key`. `fetch.lua` detects `first_byte == 0x01` with an existing `entry_indexes_key` (`legacy_indexed == 1`), allowing `Loader.readEntry` to return the value locally while wrapping it in `EntryMeta.doNotCache` so composed upstream tiers cannot cache a copy lacking secondary IDs.
 - Unknown discriminator bytes are defensively deleted (`DEL`) on read to prevent livelock on corrupt or pre-2.0 keys.
@@ -140,7 +142,7 @@ After RESP2 / Carmine `car/parse-raw` decoding (`Lua true -> 1`, `Lua false -> n
 
  Lua `false` is used instead of `nil` because `nil` truncates Lua array replies in Redis. Callers check `count == 2` before testing slot `0`.
 
-For indexed hits (`0x02`, or `0x01` with `legacy_indexed == 1`), if `active_invalidation_records_key` is non-empty, `fetch.lua` checks whether any of the entry's secondary IDs (from `entry_indexes_key`) appear in an active invalidation hash—adapting between `HKEYS` and 500-key batched `HMGET` based on cardinality—and returns `[nil, invalidation]` instead of serving stale data.
+For indexed hits (`0x02`, `0x05`, or `0x01` with `legacy_indexed == 1`), if `active_invalidation_records_key` is non-empty, `fetch.lua` checks whether any of the entry's secondary IDs (from `entry_indexes_key`) appear in an active invalidation hash—adapting between `HKEYS` and 500-key batched `HMGET` based on cardinality—and returns `[nil, invalidation]` instead of serving stale data.
 
 ### `ifCached`
 

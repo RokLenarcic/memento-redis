@@ -9,11 +9,11 @@
             [memento.redis.test-util :as util]
             [taoensso.carmine :as car]
             [taoensso.carmine.protocol :as p])
-  (:import (io.airlift.compress.lz4 Lz4Decompressor)
-           (java.io ByteArrayOutputStream)
-           (java.nio ByteBuffer)
+  (:import (java.io ByteArrayOutputStream)
+           (java.security MessageDigest)
            (java.util Arrays Random)
            (memento.base Segment)
+           (memento.redis TailOutputStream)
            (memento.redis.keys ByteKey)))
 
 (use-fixtures :each util/fixture-wipe)
@@ -135,48 +135,67 @@
               :glob (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg "c*?[\\]"))))
               :kw (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg ::kw-cache))))})))))
 
-(deftest lz4-tail-compression-test
-  (let [prefix (byte-array [1 2 3 4])
+(deftest sha256-tail-digest-test
+  (let [sha256 (fn [^bytes ba] (.digest (doto (MessageDigest/getInstance "SHA-256") (.update ba))))
+        prefix (byte-array [1 2 3 4])
         big-compressible (apply str (repeat 12000 "a"))
         out1 (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
         res1 (keys/finish-with-tail! out1 big-compressible)
         out1b (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
         res1b (keys/finish-with-tail! out1b big-compressible)
-        uncompressed-len (.getInt (ByteBuffer/wrap res1 5 4))
-        decompressed (byte-array uncompressed-len)
-        _ (.decompress (Lz4Decompressor.) res1 9 (- (alength res1) 9) decompressed 0 uncompressed-len)
         rng (Random. 42)
         incompressible (byte-array 10000)
         _ (.nextBytes rng incompressible)
         out2 (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
         res2 (keys/finish-with-tail! out2 incompressible)
         out3 (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
-        res3 (keys/finish-with-tail! out3 :small)]
+        res3 (keys/finish-with-tail! out3 :small)
+        ;; Exact 128-byte boundary check on TailOutputStream
+        exact-128 (byte-array 128 (byte 7))
+        out-128 (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
+        tos-128 (doto (TailOutputStream. out-128) (.write exact-128) (.write (byte-array 0)))
+        res-128 (.finish tos-128)
+        over-129 (byte-array 129 (byte 7))
+        out-129 (doto (ByteArrayOutputStream.) (.write prefix 0 (alength prefix)))
+        tos-129 (doto (TailOutputStream. out-129) (.write exact-128) (.write 7))
+        res-129 (.finish tos-129)]
     (is (= {:prefix-preserved-1? true
-            :compressed-tag? true
+            :digest-tag-1? true
+            :digest-len-1 (+ 4 1 32)
             :deterministic? true
-            :shrunk? true
-            :decompressed-matches-equibytes? true
+            :digest-1-matches? true
             :prefix-preserved-2? true
-            :incompressible-raw-tag? true
-            :incompressible-matches-equibytes? true
+            :digest-tag-2? true
+            :digest-len-2 (+ 4 1 32)
+            :digest-2-matches? true
             :small-raw-tag? true
-            :small-matches-equibytes? true}
+            :small-matches-equibytes? true
+            :boundary-128-raw-tag? true
+            :boundary-128-matches? true
+            :boundary-129-digest-tag? true
+            :boundary-129-matches? true}
            {:prefix-preserved-1? (Arrays/equals prefix (Arrays/copyOf res1 4))
-            :compressed-tag? (= 1 (aget res1 4))
+            :digest-tag-1? (= 1 (aget res1 4))
+            :digest-len-1 (alength res1)
             :deterministic? (Arrays/equals res1 res1b)
-            :shrunk? (< (alength res1) 1000)
-            :decompressed-matches-equibytes? (Arrays/equals (eb/serialize big-compressible) decompressed)
+            :digest-1-matches? (Arrays/equals (sha256 (eb/serialize big-compressible))
+                                              (Arrays/copyOfRange res1 5 (alength res1)))
             :prefix-preserved-2? (Arrays/equals prefix (Arrays/copyOf res2 4))
-            :incompressible-raw-tag? (= 0 (aget res2 4))
-            :incompressible-matches-equibytes? (Arrays/equals (eb/serialize incompressible)
-                                                              (Arrays/copyOfRange res2 5 (alength res2)))
+            :digest-tag-2? (= 1 (aget res2 4))
+            :digest-len-2 (alength res2)
+            :digest-2-matches? (Arrays/equals (sha256 (eb/serialize incompressible))
+                                              (Arrays/copyOfRange res2 5 (alength res2)))
             :small-raw-tag? (= 0 (aget res3 4))
             :small-matches-equibytes? (Arrays/equals (eb/serialize :small)
-                                                     (Arrays/copyOfRange res3 5 (alength res3)))}))))
+                                                     (Arrays/copyOfRange res3 5 (alength res3)))
+            :boundary-128-raw-tag? (= 0 (aget res-128 4))
+            :boundary-128-matches? (Arrays/equals exact-128 (Arrays/copyOfRange res-128 5 (alength res-128)))
+            :boundary-129-digest-tag? (= 1 (aget res-129 4))
+            :boundary-129-matches? (Arrays/equals (sha256 over-129)
+                                                  (Arrays/copyOfRange res-129 5 (alength res-129)))}))))
 
-(deftest compressed-large-args-still-match-wildcards-test
-  ;; Arguments exceeding the 8KB LZ4 threshold compress only the args tail;
+(deftest hashed-large-args-still-match-wildcards-test
+  ;; Arguments exceeding the 128-byte SHA-256 threshold hash only the args tail;
   ;; cache/segment/base wildcards, as-map, memo-clear!, and nuke!! still find them.
   (let [big-arg (apply str (repeat 12000 "a"))
         f (m/memo (fn [s] (count s))
@@ -413,23 +432,25 @@
                   :scan-str (util/key-set (car/wcar {} (car/keys (keys/cache-wildcard-key kg-str "c"))))
                   :preds (mapv (fn [kg] (mapv #(keys/cache-key? kg "c" %) [k-val k-clj k-str]))
                                [kg-val kg-clj kg-str])}))))
-      (testing "LZ4 tail compression uses the configured :numbers policy"
-        (let [big-int (vec (repeat 4000 1))
-              big-dbl (vec (repeat 4000 1.0))
+      (testing "SHA-256 tail hashing uses the configured :numbers policy"
+        (let [big-int (vec (repeat 400 1))
+              big-dbl (vec (repeat 400 1.0))
               opts-clj (eb/options {:numbers :clojure})
               out-int (ByteArrayOutputStream.)
               out-dbl (ByteArrayOutputStream.)
               res-int (keys/finish-with-tail! out-int big-int opts-clj)
               res-dbl (keys/finish-with-tail! out-dbl big-dbl opts-clj)
-              len-dbl (.getInt (ByteBuffer/wrap res-dbl 1 4))
-              decompressed (byte-array len-dbl)
-              _ (.decompress (Lz4Decompressor.) res-dbl 5 (- (alength res-dbl) 5) decompressed 0 len-dbl)]
-          (is (= {:compressed? [true true]
+              expected-dbl (.digest (doto (MessageDigest/getInstance "SHA-256")
+                                      (.update (eb/serialize big-dbl opts-clj))))]
+          (is (= {:hashed? [true true]
+                  :lengths [33 33]
                   :distinct-under-clojure? true
-                  :decompressed-matches-clojure? true}
-                 {:compressed? [(= 1 (aget res-int 0)) (= 1 (aget res-dbl 0))]
+                  :digest-matches-clojure? true}
+                 {:hashed? [(= 1 (aget res-int 0)) (= 1 (aget res-dbl 0))]
+                  :lengths [(alength res-int) (alength res-dbl)]
                   :distinct-under-clojure? (not (Arrays/equals res-int res-dbl))
-                  :decompressed-matches-clojure? (Arrays/equals (eb/serialize big-dbl opts-clj) decompressed)}))))
+                  :digest-matches-clojure? (Arrays/equals expected-dbl
+                                                          (Arrays/copyOfRange res-dbl 1 (alength res-dbl)))}))))
       (finally
         (mr/nuke!! {} kg-val)
         (mr/nuke!! {} kg-clj)

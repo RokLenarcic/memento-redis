@@ -15,7 +15,9 @@ before cutover.
   canonical encoding (defaulting to `:value` transitive numeric `==`, where `1`, `1.0`, and `1M`
   share a key; configurable via `:memento.redis/numbers` with `:value`, `:clojure`, or `:strict`,
   and via optional Equibytes `opts` on `memento.redis/sha1` / `memento.redis/sha256`), with
-  automatic LZ4 compression on argument and secondary-ID tails over 8 KB.
+  automatic streaming SHA-256 hashing on argument and secondary-ID tails over 128 bytes,
+  and automatic JDK DEFLATE compression on cached values and trailing `as-map` metadata over 2 KB
+  (avoiding Airlift LZ4 / `sun.misc.Unsafe` warnings on Java 24+).
   `as-map` recovers segment IDs and projected argument keys from optional trailing metadata in
   `EntryEnvelope` rather than deserializing Redis keys. Existing 3.0 keys and digest-based keys will
   not match 3.1 lookups or invalidations.

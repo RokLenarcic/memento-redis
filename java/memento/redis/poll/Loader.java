@@ -213,7 +213,7 @@ public class Loader {
 
     private static Object readEntry(IPersistentVector reply, byte[] raw) {
         Object value = EntryEnvelope.readEnvelope(raw);
-        if (raw[0] == EntryEnvelope.TYPE_PLAIN) {
+        if (EntryEnvelope.isPlainEntry(raw)) {
             value = EntryMeta.unwrap(value);
             if (((Number) reply.valAt(2)).longValue() == 1) {
                 // Older writers indexed loads in Redis without serializing their IDs.

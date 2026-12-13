@@ -77,19 +77,16 @@
 (defn get-entry
   "Retrieve a full test generator keyed entry and decode it back to a
   test-friendly Clojure value:
-    nil bytes              → nil
-    17-byte 0x03 marker    → UUID
-    0x01/0x02 envelope     → user value (EntryMeta.getV)
-    anything else (legacy) → returned as-is (raw bytes)"
+    nil bytes                   → nil
+    17-byte 0x03 marker         → UUID
+    0x01/0x02/0x04/0x05 envelope → user value (EntryMeta.getV)
+    anything else (legacy)      → returned as-is (raw bytes)"
   [k]
   (let [^bytes raw (car/wcar {} (car/parse-raw (car/get (test-key k))))]
     (cond
       (nil? raw) nil
       (Load/isLoadMarker raw) (Load/loadMarker raw)
-      (and (pos? (alength raw))
-            (or (= EntryEnvelope/TYPE_PLAIN (aget raw 0))
-                (= EntryEnvelope/TYPE_INDEXED (aget raw 0))))
-          (EntryMeta/unwrap (EntryEnvelope/readEnvelope raw))
+      (EntryEnvelope/isEntryEnvelope raw) (EntryMeta/unwrap (EntryEnvelope/readEnvelope raw))
       :else raw)))
 
 (defn get-entry*

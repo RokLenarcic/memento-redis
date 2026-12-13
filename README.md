@@ -6,7 +6,7 @@ Redis-backed cache implementation for [Memento](https://github.com/roklenarcic/m
 
 - Shared caching across multiple JVMs with cross-process stampede protection
 - Distributed secondary-ID invalidation (`memo-clear-sec-id!` and `with-invalidation`)
-- Canonical [Equibytes](https://github.com/RokLenarcic/equibytes) key encoding with automatic LZ4 compression for large key tails
+- Canonical [Equibytes](https://github.com/RokLenarcic/equibytes) key encoding with automatic SHA-256 tail hashing and DEFLATE value compression
 
 For Memento version compatibility and migration instructions, see the [Upgrade Guide](doc/upgrade.md). For wire formats, Lua scripts, and protocol details, see [Internals](doc/internals.md).
 
@@ -153,12 +153,13 @@ A single Redis database holds flat keys for potentially many caches and function
 2. **Function / segment ID** (`mc/id`, Var name, or anonymous function identity)
 3. **Call arguments** (after any `mc/key-fn`)
 
-### Canonical Key Equality and Compression
+### Canonical Key Equality, Tail Hashing, and Compression
 
 By default, Memento Redis encodes keys and secondary IDs using [Equibytes](https://github.com/RokLenarcic/equibytes):
 
 - Equivalent values produce identical Redis keys regardless of concrete collection type, map/set insertion order, or numeric representation (for example, `(f 1)` and `(apply f (list 1))`, `(int 1)` / `(long 1)` / `1.0` / `1M`, `0.1` / `0.1M` / `1/10`, or maps/sets with different insertion orders). Exact rationals stay distinct from truncated floats (`1/3` ≠ `0.3333333333333333`). Metadata on arguments is ignored for key identity.
-- Entry argument and secondary-ID key tails over 8 KB are LZ4-compressed automatically when compression shrinks them, without breaking `as-map`, `memo-clear!`, `memo-clear-cache!`, or `mr/nuke!!`.
+- Entry argument and secondary-ID key tails over 128 bytes are streamed into SHA-256 (32 bytes) automatically, keeping Redis keys compact without breaking `as-map`, `memo-clear!`, `memo-clear-cache!`, or `mr/nuke!!`.
+- Cached values (and trailing `as-map` key metadata) over 2 KB are automatically DEFLATE-compressed when compression shrinks them.
 
 ### Numeric Equivalence Policy (`mr/numbers`)
 
@@ -198,7 +199,7 @@ If you memoize bare function objects without `mc/id`, `mr/anon-key` (`:memento.r
 
 ### Hashing Large Arguments (`mr/sha1`, `mr/sha256`)
 
-Although keys over 8 KB are LZ4-compressed automatically, functions taking very large arguments (such as full JSON payloads or documents) can save Redis memory by hashing arguments in `mc/key-fn`:
+Although Redis key tails over 128 bytes are SHA-256 hashed automatically (and `as-map` metadata over 2 KB is DEFLATE-compressed), functions taking very large arguments (such as full JSON payloads or documents) can avoid storing the full argument structure in entry metadata altogether by hashing arguments in `mc/key-fn`:
 
 ```clojure
 (def hashed-cache
