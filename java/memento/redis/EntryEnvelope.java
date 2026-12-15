@@ -18,6 +18,7 @@ import java.util.Arrays;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 import java.util.zip.InflaterInputStream;
+import java.util.zip.ZipException;
 
 public final class EntryEnvelope {
 
@@ -304,7 +305,7 @@ public final class EntryEnvelope {
             return -1;
         }
         int compLen = readIntBE(env, 1);
-        return (compLen < 0 || compLen > env.length - 5) ? -1 : compLen;
+        return (compLen <= 0 || compLen > env.length - 5) ? -1 : compLen;
     }
 
     private static Object readDeflatedValue(byte[] env, int compLen, boolean indexed, boolean unwrap) {
@@ -327,12 +328,23 @@ public final class EntryEnvelope {
         return tag == TYPE_PLAIN_DEFLATE || tag == TYPE_INDEXED_DEFLATE;
     }
 
+    private static boolean isMalformedPayload(Throwable failure) {
+        // Nippy wraps I/O errors while decoding a typed value. Other thaw
+        // failures, such as a missing custom reader, can be JVM-specific.
+        for (int depth = 0; failure != null && depth < 64; depth++, failure = failure.getCause()) {
+            if (failure instanceof EOFException || failure instanceof ZipException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Decode an envelope byte array. Pure: no side effects, no callbacks.
      *   0x01 / 0x04 plain             → value (cached nil is wrapped as EntryMeta)
      *   0x02 / 0x05 secondary-indexed → EntryMeta carrying secondary IDs
      *   0x03 load marker              → EntryMeta.absent
-     *   anything else                 → EntryMeta.absent
+     *   unknown or malformed framing, EOF, invalid DEFLATE → EntryMeta.absent
      *
      * Stops immediately after reading the value; any trailing {@code as-map}
      * key metadata is ignored.
@@ -345,15 +357,22 @@ public final class EntryEnvelope {
             return EntryMeta.absent;
         }
         byte tag = env[0];
-        if (isRawEnvelopeTag(tag)) {
-            DataInputStream dis = new DataInputStream(new ByteArrayInputStream(env, 1, env.length - 1));
-            return thawValue(tag == TYPE_INDEXED, dis);
+        try {
+            if (isRawEnvelopeTag(tag)) {
+                DataInputStream dis = new DataInputStream(new ByteArrayInputStream(env, 1, env.length - 1));
+                return thawValue(tag == TYPE_INDEXED, dis);
+            }
+            if (isDeflatedEnvelopeTag(tag)) {
+                int compLen = deflatedLength(env);
+                return compLen < 0 ? EntryMeta.absent : readDeflatedValue(env, compLen, tag == TYPE_INDEXED_DEFLATE, false);
+            }
+            return EntryMeta.absent;
+        } catch (Exception failure) {
+            if (isMalformedPayload(failure)) {
+                return EntryMeta.absent;
+            }
+            throw failure;
         }
-        if (isDeflatedEnvelopeTag(tag)) {
-            int compLen = deflatedLength(env);
-            return compLen < 0 ? EntryMeta.absent : readDeflatedValue(env, compLen, tag == TYPE_INDEXED_DEFLATE, false);
-        }
-        return EntryMeta.absent;
     }
 
     /**

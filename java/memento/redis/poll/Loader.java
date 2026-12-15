@@ -241,7 +241,7 @@ public class Loader {
 
     private static Object readEntry(IPersistentVector reply, byte[] raw) {
         Object value = EntryEnvelope.readEnvelope(raw);
-        if (EntryEnvelope.isPlainEntry(raw)) {
+        if (value != EntryMeta.absent && EntryEnvelope.isPlainEntry(raw)) {
             value = EntryMeta.unwrap(value);
             if (((Number) reply.valAt(2)).longValue() == 1) {
                 // Older writers indexed loads in Redis without serializing their IDs.
@@ -330,12 +330,12 @@ public class Loader {
                 load.awaitMaintenance(new MaintenanceWait.ForeignLoad(), key);
                 return RETRY;
             }
-            if (!EntryEnvelope.isEntryEnvelope(raw)) {
-                // Remove an unknown wire format rather than retry it forever.
-                s.delEntry(conn, key);
+            Object value = readEntry(entry, raw);
+            if (value == EntryMeta.absent) {
+                s.delEntryIfUnchanged(conn, key, raw);
                 return RETRY;
             }
-            Object marked = markCached(readEntry(entry, raw));
+            Object marked = markCached(value);
             return promise.deliver(marked) ? marked : EntryMeta.absent;
         }
 
@@ -575,13 +575,11 @@ public class Loader {
             // as "no completed entry available right now".
             return EntryMeta.absent;
         }
-        if (EntryEnvelope.isEntryEnvelope(raw)) {
-            return markCached(readEntry(entry, raw));
+        Object value = readEntry(entry, raw);
+        if (value == EntryMeta.absent) {
+            s.delEntryIfUnchanged(conn, key, raw);
         }
-        // Unknown / corrupt bytes: drop the key so we don't keep
-        // returning absent forever.
-        s.delEntry(conn, key);
-        return EntryMeta.absent;
+        return markCached(value);
     }
 
     public Object ifCached(Object conn, Segment segment, Object key) {

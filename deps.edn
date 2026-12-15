@@ -3,8 +3,8 @@
                  :fn compile-java
                  :ensure "target/classes"}
   :deps {org.clojure/clojure {:mvn/version "1.11.4"}
-         org.clojars.roklenarcic/equibytes {:mvn/version "0.1.20"}
-         org.clojars.roklenarcic/memento {:mvn/version "3.1.107"}
+         org.clojars.roklenarcic/equibytes {:mvn/version "0.1.21"}
+         org.clojars.roklenarcic/memento {:mvn/version "3.1.108"}
          com.taoensso/carmine {:mvn/version "3.8.1"}}
 
  :aliases {:dev {:extra-paths ["test"]

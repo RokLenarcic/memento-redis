@@ -45,6 +45,36 @@
 
 (defn load-for [^Loader loader k] (get-in (.getMaint loader) [{} (util/test-key k)]))
 
+(deftest malformed-entry-is-cleaned-up-on-read-test
+  (let [^Loader l (create-loader)
+        k (util/test-key :malformed)
+        segment (Segment. (constantly :fresh) identity "" {})]
+    (are [raw]
+      (do
+        (util/add-entry :malformed raw)
+        (let [loaded (.get l {} segment nil k)]
+          (util/add-entry :malformed raw)
+          (= [:fresh b/absent 0]
+             [loaded (.ifCached l {} segment k) (car/wcar {} (car/exists k))])))
+      (byte-array [EntryEnvelope/TYPE_PLAIN_DEFLATE 0 0])
+      (byte-array [EntryEnvelope/TYPE_INDEXED_DEFLATE 0 0 0 3 7 0 0])
+      (byte-array [EntryEnvelope/TYPE_PLAIN])
+      (byte-array [0x7f]))))
+
+(deftest corrupt-entry-cleanup-preserves-a-concurrent-replacement-test
+  (let [^Loader l (create-loader)
+        k (util/test-key :replaced-malformed)
+        fetch loader/fetch
+        segment (Segment. (constantly :recomputed) identity "" {})]
+    (util/add-entry :replaced-malformed (byte-array [EntryEnvelope/TYPE_PLAIN_DEFLATE]))
+    (with-redefs [loader/fetch (fn [& args]
+                                (let [reply (apply fetch args)]
+                                  (when (= 1 (alength ^bytes (second reply)))
+                                    (util/add-entry :replaced-malformed :replacement))
+                                  reply))]
+      (is (= [:replacement :replacement]
+             [(.get l {} segment nil k) (util/get-entry :replaced-malformed)])))))
+
 (deftest if-cached-skips-released-do-not-cache-result-test
   (let [^Loader l (create-loader)
         conn {}

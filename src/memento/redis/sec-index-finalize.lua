@@ -3,6 +3,10 @@ local sec_id_epochs_key = KEYS[2]
 local active_invalidations = KEYS[3]
 local invalidation = KEYS[4]
 local indexes = KEYS[5]
+local lease_present = 1
+if _:require-lease == "1" then
+  lease_present = redis.call('exists', invalidation)
+end
 local epoch = redis.call('incr', epoch_key)
 local entry_field = '__memento_entry__'
 
@@ -110,4 +114,4 @@ call_in_batches('hdel', invalidation, invalidated_index_keys)
 if redis.call('hlen', invalidation) == 0 then
   redis.call('srem', active_invalidations, invalidation)
 end
-return epoch
+return {epoch, lease_present}

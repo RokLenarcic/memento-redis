@@ -46,12 +46,12 @@
     {mr/anon-key :empty mr/numbers :strict})
   (let [kg (reify keys/KeysGenerator)]
     (is (= {:custom-keygen kg
-            :default-is-value (identical? (cache/conf-keygen {}) (cache/conf-keygen {mr/numbers :value}))
+            :default-is-clojure (identical? (cache/conf-keygen {}) (cache/conf-keygen {mr/numbers :clojure}))
             :distinct-policies (= 3 (count (distinct [(cache/conf-keygen {mr/numbers :value})
                                                       (cache/conf-keygen {mr/numbers :clojure})
                                                       (cache/conf-keygen {mr/numbers :strict})])))}
            {:custom-keygen (cache/conf-keygen {mr/keygen kg})
-            :default-is-value true
+            :default-is-clojure true
             :distinct-policies true})))
   (are [conf] (thrown-with-msg? ExceptionInfo #"Wrong configuration key" (cache/conf-keygen conf))
     {mr/keygen 1}

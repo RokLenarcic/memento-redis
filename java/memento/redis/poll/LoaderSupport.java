@@ -53,8 +53,7 @@ public interface LoaderSupport {
     IPersistentVector completeLoadKeys(Object keysGenerator, Object key, IPersistentSet secIds);
 
     /**
-     * Issue a {@code DEL key} against {@code conn}. Used by the corrupt-
-     * discriminator path in {@link Loader#get}'s hit branch for livelock prevention.
+     * Delete an unreadable entry only if Redis still holds the bytes we read.
      */
-    void delEntry(Object conn, Object key);
+    void delEntryIfUnchanged(Object conn, Object key, byte[] raw);
 }

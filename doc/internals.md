@@ -24,13 +24,13 @@ payload = [header] [equibytes(prefix)] [kind] ...
 ```
 
 - Leading `0x00 0x3C` makes Carmine decode `SCAN`, `KEYS`, `SMEMBERS`, and `HKEYS` replies back as exact `byte[]` payloads (with the 2-byte marker stripped) while leaving custom `String`-based `KeysGenerator` implementations unaffected.
-- Leading payload byte `header` encodes the format version (`0x01`) in the low nibble and the Equibytes `:numbers` policy in the high nibble: `0x01` (`:value`, default), `0x11` (`:clojure`), and `0x21` (`:strict`). This separates entry keyspaces and secondary-index domains across `:numbers` policies and guarantees payloads never start with `"NPY"`, avoiding Carmine's legacy Nippy header probe.
+- Leading payload byte `header` encodes the format version (`0x01`) in the low nibble and the Equibytes `:numbers` policy in the high nibble: `0x01` (`:value`), `0x11` (`:clojure`, default), and `0x21` (`:strict`). This separates entry keyspaces and secondary-index domains across `:numbers` policies and guarantees payloads never start with `"NPY"`, avoiding Carmine's legacy Nippy header probe.
 
 ### Equibytes Encoding and SHA-256 Tails
 
 Key components are encoded with [Equibytes](https://github.com/RokLenarcic/equibytes) (`equibytes.core/write-to`), which produces a compact, strictly prefix-free, one-way canonical byte representation:
 
-- Numeric equivalence is controlled by Equibytes' `:numbers` policy (configured via `:memento.redis/numbers` or the optional `opts` map on `default-keys-generator`): `:value` (default, transitive `==` via reduced rationals), `:clojure` (Clojure `=` numeric categories), or `:strict` (concrete JVM numeric types and `BigDecimal` scale).
+- Numeric equivalence is controlled by Equibytes' `:numbers` policy (configured via `:memento.redis/numbers` or the optional `opts` map on `default-keys-generator`): `:clojure` (default, Clojure `=` numeric categories), `:value` (transitive `==` via reduced rationals), or `:strict` (concrete JVM numeric types and `BigDecimal` scale).
 - Sequential collections share one tag; unordered maps and sets are sorted by canonical element/entry bytes; records preserve class identity; `IObj` metadata is ignored.
 
 Prefix fields (`prefix`, `cache-name`, `segment-id`, `token`) are written uncompressed so prefix matching works directly on wire bytes. Variable tails (`args-key`, `secondary-id`) are preceded by a 1-byte mode tag (`0x00` raw Equibytes, `0x01` 32-byte SHA-256 digest of Equibytes). Tails exceeding 128 bytes spill over in streaming fashion (`memento.redis.TailOutputStream`) into SHA-256, leaving the uncompressed prefix intact for `SCAN MATCH` globs (which escape `*`, `?`, `[`, and `\` across all prefix bytes before appending `*`).
@@ -88,7 +88,7 @@ Every value stored under an `entry-key` begins with a single discriminator byte 
 - Because Equibytes keys are one-way, cache writes append `[segment-id args-key]` serialized via `nippy/freeze-to-out!` prefixed with a 1-byte mode tag (`0x00` raw, `0x01` raw DEFLATE when over 2 KB and smaller) at the end of the envelope so `as-map` can recover segment IDs and projected argument keys without reversible Redis keys. Hot-path reads (`EntryEnvelope.readEnvelope`) stop immediately after decoding `value` and never read the trailing metadata. If `[segment-id args-key]` contains a type Nippy cannot freeze, the trailing metadata is omitted and `as-map` falls back to the Redis key.
 - Stored indexed envelopes do not carry a write epoch; epochs validate in-flight completions only, while secondary-index deletion removes already-stored entries.
 - **Legacy plain-indexed entries:** Versions prior to 3.0.40 wrote indexed entries with `0x01` envelopes and recorded secondary IDs only in `entry_indexes_key`. `fetch.lua` detects `first_byte == 0x01` with an existing `entry_indexes_key` (`legacy_indexed == 1`), allowing `Loader.readEntry` to return the value locally while wrapping it in `EntryMeta.doNotCache` so composed upstream tiers cannot cache a copy lacking secondary IDs.
-- Unknown discriminator bytes are defensively deleted (`DEL`) on read to prevent livelock on corrupt or pre-2.0 keys.
+- Unknown discriminators, invalid compressed framing, and payloads that fail with EOF or invalid DEFLATE data are treated as misses. The loader deletes the unreadable entry only if Redis still holds the exact bytes it read.
 
 ## Load Coordination and Local State Machine
 
@@ -169,9 +169,10 @@ Secondary-ID invalidation combines three Redis mechanisms:
   2. Records the new epoch for each invalidated ID in `sec_id_epochs_key` (pruning if over `16,384` fields).
   3. Populates a leased hash `invalidation` containing the affected `id_key`s, adds it to `active_invalidation_records_key`, and sets `PEXPIRE active-fade-ms`.
 - **`sec-index-finalize.lua`** (used when exiting `with-invalidation` or running `memo-clear-sec-id!`):
-  1. Increments `epoch_key` and records the new epoch for all affected IDs (even when `invalidate=0` on a failed `with-invalidation` body, ensuring overlapping loads still detect the interval after the active record is removed).
-  2. When `invalidate=1`: collects distinct `entry_indexes_key`s from all invalidated `id_key` sets, reads each reverse hash with `HGETALL`, verifies it still references at least one invalidated ID, unlinks matching entry keys and reverse hashes in batches of 500, removes reverse pointers from surviving `id_key` sets (cleaning up newly empty sets from `indexes_key`), and unlinks the invalidated `id_key` sets.
-  3. Removes the invalidated IDs from the `invalidation` hash and removes `invalidation` from `active_invalidation_records_key` when empty.
+  1. In normal finalization, checks whether the active-invalidation hash still exists. Startup rollback skips this check.
+  2. Increments `epoch_key` and records the new epoch for all affected IDs (even when `invalidate=0` on a failed `with-invalidation` body, ensuring overlapping loads still detect the interval after the active record is removed).
+  3. When `invalidate=1`: collects distinct `entry_indexes_key`s from all invalidated `id_key` sets, reads each reverse hash with `HGETALL`, verifies it still references at least one invalidated ID, unlinks matching entry keys and reverse hashes in batches of 500, removes reverse pointers from surviving `id_key` sets (cleaning up newly empty sets from `indexes_key`), and unlinks the invalidated `id_key` sets.
+  4. Removes the invalidated IDs from the `invalidation` hash and removes `invalidation` from `active_invalidation_records_key` when empty. Returns the new epoch and the lease status so the caller can report a lost lease after cleanup.
 
 ### Bounded Epoch History
 
@@ -195,7 +196,7 @@ When an indexed load finishes computing, `finish-load-w-sec.lua` (or `abandon-lo
 
 On each tick, due tasks run across active connections (using `util/run-parallel!` when multiple connections are active):
 
-1. **Active-invalidation lease refresh** (every `active_invalidation_fade / 3`): extends `PEXPIRE` on every `with-invalidation` record owned by this JVM.
+1. **Active-invalidation lease refresh** (every `active_invalidation_fade / 3`): extends `PEXPIRE` on every `with-invalidation` record owned by this JVM. A missing lease is logged if its domain is still registered under that invalidation token after rechecking under the lifecycle lock.
 2. **Foreign-load polling & load-marker refresh** (every tick; marker refresh every `1000` ms):
    - Refreshes non-null owned/candidate markers via `refresh-load-markers.lua` in batches of 1,000.
    - Polls `MaintenanceWait.ForeignLoad` keys via `cached-entries.lua`, which inspects only byte 1 (`GETRANGE key 0 0`) and returns 1-based indices of keys no longer holding `0x03`, avoiding value payload copies.
@@ -207,5 +208,6 @@ On each tick, due tasks run across active connections (using `util/run-parallel!
 `memento.redis.sec-index` tracks invalidation and cleanup domains by `[conn-target sec-indexes-key]`, where `conn-target` normalizes a Carmine `:spec` down to `{:host :port :db}` (ignoring pool objects, credentials, timeouts, and SSL/instrumentation callbacks):
 
 - Cache creation eagerly resolves and registers its initial non-nil connection so write-only invalidator JVMs participate in `memo-clear-sec-id!` and `with-invalidation` before any cache read occurs.
+- Resolvers that returned `nil` at cache creation are held weakly until registration and checked again before secondary-ID invalidation starts.
 - Replacing a closed Carmine `ConnectionPool` with a fresh pool for the same `{:host :port :db}` updates the domain's connection in place (including lazily from registered `IDeref`/fn sources if invalidation runs before the next cache read).
 - `memento.redis/retire-conn!` increments `retirement-epoch` and removes all domain/index registrations for that `conn-target` so closed pools are never contacted again unless re-registered by a subsequent live cache call.

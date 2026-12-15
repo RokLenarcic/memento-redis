@@ -137,7 +137,7 @@
     (validate-custom-keygen kg)
     (let [anon-key (validate-supported-opt (:memento.redis/anon-key conf :stringify)
                                            :memento.redis/anon-key supported-anon-keys "anon-key strategy")
-          numbers (validate-supported-opt (:memento.redis/numbers conf :value)
+          numbers (validate-supported-opt (:memento.redis/numbers conf keys/default-numbers-policy)
                                           :memento.redis/numbers keys/numbers-policies "numbers policy")]
       (get default-keygens [anon-key numbers]))))
 
@@ -161,7 +161,7 @@
    (let [unset (Object.)
          last-conn (volatile! unset)
          last-epoch (volatile! -1)]
-     (fn []
+     (fn resolve-conn []
        (let [current (conn)]
          (when (some? current)
            (let [epoch (.get sec-index/retirement-epoch)]
@@ -170,6 +170,7 @@
                (if (some? conn-source)
                  (sec-index/register-domain! current keygen conn-source)
                  (sec-index/register-domain! current keygen))
+               (sec-index/unregister-deferred-conn! resolve-conn)
                (vreset! last-conn current)
                (vreset! last-epoch epoch))))
          current)))))
@@ -214,7 +215,9 @@
                 nil)]
     ;; Register eagerly so a process that only performs invalidation still knows
     ;; which Redis domain to clear. The resolver continues registering rotations.
-    ((-> cache :fns :conn))
+    (let [resolve-conn (-> cache :fns :conn)]
+      (when (nil? (resolve-conn))
+        (sec-index/register-deferred-conn! resolve-conn)))
     (deref daemon/daemon-thread)
     (assoc cache :lookup (loader/for-conf conf (-> cache :fns :keygen)))))
 

@@ -284,6 +284,7 @@
                 :load-ms load-ms}))))
 
 (def ^:private clear-old-indexes-script (slurp (io/resource "memento/redis/poll/clear-old-indexes.lua")))
+(def ^:private delete-entry-if-unchanged-script (slurp (io/resource "memento/redis/poll/delete-entry-if-unchanged.lua")))
 (def abandon-load-script (slurp (io/resource "memento/redis/poll/abandon-load.lua")))
 (def abandon-load-w-sec-script
   (str sec-index/sec-index-common-script "\n" (slurp (io/resource "memento/redis/poll/abandon-load-w-sec.lua"))))
@@ -419,8 +420,9 @@
       (if (seq sec-ids)
         (sec-index/keys-param-for-sec-idx kg k sec-ids)
         [k (keys/sec-indexes-key kg) (keys/entry-sec-index-key kg k)]))
-    (delEntry [_ conn key]
-      (car/wcar conn (car/del key)))))
+    (delEntryIfUnchanged [_ conn key raw]
+      (car/wcar conn
+        (car/lua delete-entry-if-unchanged-script [key] [(car/raw raw)])))))
 
 (defn for-conf [conf keygen]
   (Loader. keygen

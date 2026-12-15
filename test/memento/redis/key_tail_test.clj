@@ -32,6 +32,16 @@
     (is (= (into (conj prefix 0) (eb/serialize :small))
            (vec (keys/finish-with-tail! (stream-with-prefix prefix) :small))))))
 
+(deftest nested-key-encoding-does-not-reset-the-outer-digest-test
+  (let [prefix [1 2 3 4]
+        large-arg (.repeat "a" 65536)
+        tail (lazy-seq
+               (keys/finish-with-tail! (stream-with-prefix prefix) (.repeat "b" 1024))
+               (list :end))
+        actual (keys/finish-with-tail! (stream-with-prefix prefix) [large-arg tail])]
+    (is (= (into (conj prefix 1) (sha256 (eb/serialize [large-arg '(:end)])))
+           (vec actual)))))
+
 (deftest tail-stream-hashes-only-after-128-bytes-test
   (let [prefix [1 2 3 4]
         raw-tail (byte-array 128 (byte 7))

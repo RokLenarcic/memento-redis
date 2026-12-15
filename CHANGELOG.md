@@ -12,9 +12,9 @@ before cutover.
 - Requires Memento `3.1.104` or later.
 - **Equibytes canonical binary key and digest format:** Default Redis keys (`default-keys-generator`)
   and `memento.redis/sha1` / `memento.redis/sha256` now use [Equibytes](https://github.com/RokLenarcic/equibytes)
-  canonical encoding (defaulting to `:value` transitive numeric `==`, where `1`, `1.0`, and `1M`
-  share a key; configurable via `:memento.redis/numbers` with `:value`, `:clojure`, or `:strict`,
-  and via optional Equibytes `opts` on `memento.redis/sha1` / `memento.redis/sha256`), with
+  canonical encoding (Redis now defaults to `:clojure` numeric equality; set `:memento.redis/numbers`
+  to `:value` to keep the previous 3.1 keyspace or to `:strict` for per-type equality),
+  The one-argument digest helpers still use `:value`), with
   automatic streaming SHA-256 hashing on argument and secondary-ID tails over 128 bytes,
   and automatic JDK DEFLATE compression on cached values and trailing `as-map` metadata over 2 KB
   (avoiding Airlift LZ4 / `sun.misc.Unsafe` warnings on Java 24+).
@@ -27,6 +27,10 @@ before cutover.
 
 ### Improvements & Fixes
 
+- Upgraded Equibytes to `0.1.21` and Memento to `3.1.108`.
+- Nested key encodings no longer share SHA-256 state. Malformed entries are discarded only
+  if they have not been replaced since the read, and invalidation discovers connections
+  that became available after cache creation.
 - Equal argument sequences, nested collections, numbers, metadata-bearing values, and secondary IDs
   now produce identical Redis keys and digests across direct calls, `apply`, `if-cached`,
   `memo-add!`, `memo-clear!`, `memo-clear-sec-id!`, and `with-invalidation`.

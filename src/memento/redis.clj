@@ -57,7 +57,7 @@
 
   Use with `:memento.core/key-fn` to hash very large arguments into compact
   fixed-size key tails (pass matching options such as
-  `#(mr/sha256 % {:numbers :clojure})` when using a non-default `mr/numbers`
+   `#(mr/sha256 % {:numbers :clojure})` to match the default `mr/numbers`
   policy). Note that default entry keys already SHA-256 hash tails over 128
   bytes automatically; hashing in `mc/key-fn` additionally avoids storing the
   full argument structure in trailing `as-map` value metadata."
@@ -77,7 +77,7 @@
 
   Use with `:memento.core/key-fn` to hash very large arguments into compact
   fixed-size key tails (pass matching options such as
-  `#(mr/sha1 % {:numbers :clojure})` when using a non-default `mr/numbers`
+   `#(mr/sha1 % {:numbers :clojure})` to match the default `mr/numbers`
   policy). Note that default entry keys already SHA-256 hash tails over 128
   bytes automatically; hashing in `mc/key-fn` additionally avoids storing the
   full argument structure in trailing `as-map` value metadata."
@@ -106,10 +106,10 @@
   "Controls Equibytes' `:numbers` equivalence policy used by the default
   `KeysGenerator` for cache names, segment IDs, arguments, and secondary IDs.
   Supported values:
-  - `:value` (default) — transitive numeric `==` across all finite numeric types
+   - `:value` — transitive numeric `==` across all finite numeric types
     via reduced rationals (`1`, `(int 1)`, `1N`, `1.0`, `1M`, `1.00M` all match;
     `0.1`, `0.1M`, `1/10` all match; `-0.0`, `0.0`, `0` all match)
-  - `:clojure` — Clojure `=` numeric categories (`1`, `(int 1)`, `1N` match;
+   - `:clojure` (default) — Clojure `=` numeric categories (`1`, `(int 1)`, `1N` match;
     `1.0` and `(float 1.0)` match with `-0.0` = `0.0`; `1.0M` = `1.00M` = `1M`;
     integers, floats, decimals, and ratios stay distinct from one another)
   - `:strict` — concrete JVM numeric types & `BigDecimal` scale (`(int 1)` ≠ `1`,

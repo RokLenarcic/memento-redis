@@ -110,6 +110,27 @@
                   sec-idx/active-invalidations (atom {})]
       (f domains indexes))))
 
+(deftest expired-lease-is-reported-and-finalization-still-clears-entries-test
+  (with-isolated-domains
+    (fn [_ _]
+      (let [source (atom :old)
+            sec-id ::expired-lease
+            active-key (keys/active-invalidation-records-key util/test-keygen)
+            f (m/memo #(m/with-sec-id @source sec-id) util/cache-conf)]
+        (is (= :old (f)))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Redis invalidation lease expired"
+                              (m/with-invalidation [sec-id]
+                                (let [[record] (car/wcar {} (car/smembers active-key))]
+                                  (car/wcar {} (car/pexpire (keys/normalize-key record) 0)))
+                                (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Redis invalidation lease expired"
+                                                      (sec-idx/refresh-active-invalidations!)))
+                                (reset! source :new))))
+        (is (= [{} 0 {} :new]
+               [@sec-idx/active-invalidations
+                (car/wcar {} (car/scard active-key))
+                (m/as-map f)
+                (f)]))))))
+
 (defn- rotate-pool! [conn replacement]
   (let [[old _] (reset-vals! conn {:pool replacement})]
     (.close ^AutoCloseable (:pool old))))

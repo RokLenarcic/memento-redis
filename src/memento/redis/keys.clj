@@ -16,7 +16,7 @@
   2-byte marker stripped) while leaving custom `String` `KeysGenerator`s
   unchanged. Leading payload byte `header` combines the format version in the
   low nibble (`0x01`) with the Equibytes `:numbers` policy in the high nibble:
-  `0x01` (`:value`, default), `0x11` (`:clojure`), and `0x21` (`:strict`).
+  `0x01` (`:value`), `0x11` (`:clojure`, default), and `0x21` (`:strict`).
   This isolates keyspaces and secondary-index domains per `:numbers` policy and
   ensures payloads never start with `\"NPY\"`, bypassing Carmine's legacy Nippy
   probe.
@@ -85,6 +85,8 @@
   "Supported Equibytes `:numbers` equivalence policies for key generation."
   #{:value :clojure :strict})
 
+(def default-numbers-policy :clojure)
+
 (def ^:private number-policy-specs
   {:value   {:header (int format-version)          :eb-opts (eb/options {:numbers :value})}
    :clojure {:header (int (bit-or 0x10 format-version)) :eb-opts (eb/options {:numbers :clojure})}
@@ -108,7 +110,7 @@
     (validate-keygen-opts-map! opts))
   (let [numbers (if (and (map? opts) (contains? opts :numbers))
                   (:numbers opts)
-                  :value)]
+                   default-numbers-policy)]
     (or (get number-policy-specs numbers)
         (throw (ex-info "Wrong configuration key: unknown numbers policy"
                         {:key :memento.redis/numbers
@@ -360,8 +362,8 @@
   "Creates the default canonical binary `KeysGenerator`.
 
   `opts` (optional) is `nil` or a map supporting:
-  - `:numbers` — Equibytes numeric equivalence policy: `:value` (default),
-    `:clojure`, or `:strict`. Each policy uses a distinct key header byte,
+   - `:numbers` — Equibytes numeric equivalence policy: `:clojure` (default),
+     `:value`, or `:strict`. Each policy uses a distinct key header byte,
     isolating entry keyspaces and secondary-index domains."
   ([memento-space-prefix memento-secondary-index-prefix anon-key-strat]
    (default-keys-generator memento-space-prefix memento-secondary-index-prefix anon-key-strat nil))

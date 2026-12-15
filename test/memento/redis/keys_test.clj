@@ -25,14 +25,14 @@
             :same-hash? true
             :distinct? true
             :payload-roundtrip? true
-            :wire-starts-with-bs-bin? true}
+            :wire-prefix [0 60 0x11]}
            {:is-byte-key? (instance? ByteKey k1)
             :equal? (= k1 k2)
             :same-hash? (= (.hashCode k1) (.hashCode k2))
             :distinct? (not= k1 k3)
             :payload-roundtrip? (= k1 (keys/payload->byte-key
                                         (Arrays/copyOfRange ^bytes (p/byte-str k1) 2 (alength ^bytes (p/byte-str k1)))))
-            :wire-starts-with-bs-bin? (= [0 60 1] (vec (take 3 (p/byte-str k1))))}))))
+            :wire-prefix (vec (take 3 (p/byte-str k1)))}))))
 
 (deftest keyscan-test
   (testing "Scanning function works"
@@ -145,7 +145,7 @@
     (is (= {} (m/as-map f)))))
 
 (deftest npy-prefix-and-shared-space-sec-prefix-test
-  ;; Format version byte 0x01 prevents Carmine's issue-83 "NPY" heuristic from
+  ;; The format header prevents Carmine's issue-83 "NPY" heuristic from
   ;; misinterpreting payloads, and distinct kind bytes keep space/sec keys disjoint
   ;; even when both prefixes are identical.
   (let [kg (keys/default-keys-generator "NPY" "NPY" :stringify)
@@ -199,11 +199,11 @@
 (deftest canonical-key-equality-test
   (let [kg util/test-keygen
         seg1 (Segment. identity identity (with-meta [:adder (int 3) (array-map :a 1 :b 2)] {:m 1}) {})
-        seg2 (Segment. identity identity (list :adder 3.0 (array-map :b 2M :a 1N)) {})
+        seg2 (Segment. identity identity (list :adder 3N (array-map :b 2N :a 1N)) {})
         cname1 (array-map :tenant (int 1) :env :prod)
-        cname2 (hash-map :env :prod :tenant 1.0)
+        cname2 (hash-map :env :prod :tenant 1N)
         k1 (keys/entry-key kg cname1 seg1 (seq [(array-map :a 1 :b 2) (sorted-set :y :x) 0.1M]))
-        k2 (keys/entry-key kg cname2 seg2 (list (hash-map :b 2 :a 1) #{:x :y} 1/10))]
+        k2 (keys/entry-key kg cname2 seg2 (list (hash-map :b 2 :a 1) #{:x :y} 0.10M))]
     (testing "entry-key, wildcards, and predicates follow Equibytes canonical equivalence"
       (car/wcar {} (car/set k1 1))
       (is (= {:keys-equal? true
@@ -222,11 +222,8 @@
       (are [a b] (= (keys/sec-index-id-key kg a) (keys/sec-index-id-key kg b))
         (array-map :a 1 :b 2) (array-map :b 2 :a 1)
         (int 1) (long 1)
-        1 1.0
-        1 1M
         1.0M 1.00M
-        0.1 1/10
-        0.1M 1/10
+        0.1M 0.10M
         -0.0 0.0
         #{:a :b} (sorted-set :b :a)
         [1 2] '(1 2)

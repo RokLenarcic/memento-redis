@@ -11,9 +11,9 @@ import java.security.NoSuchAlgorithmException;
  * <p>Writes a leading mode byte ({@link #TAIL_RAW} = {@code 0x00}) into the
  * caller's {@link ByteArrayOutputStream} and passes tail bytes straight through
  * while the tail stays within {@code threshold} bytes. If the tail exceeds
- * {@code threshold}, spills over into a {@link ThreadLocal} SHA-256
- * {@link MessageDigest}, feeding previously written tail bytes and streaming
- * all remaining bytes without growing the underlying buffer further.
+ * {@code threshold}, spills over into its own SHA-256 {@link MessageDigest},
+ * feeding the previously written tail bytes and streaming the rest without
+ * growing the underlying buffer further.
  */
 public final class TailOutputStream extends OutputStream {
 
@@ -21,13 +21,13 @@ public final class TailOutputStream extends OutputStream {
     public static final byte TAIL_SHA256 = 0x01;
     public static final int DEFAULT_THRESHOLD = 128;
 
-    private static final ThreadLocal<MessageDigest> TL_SHA256 = ThreadLocal.withInitial(() -> {
+    private static MessageDigest newDigest() {
         try {
             return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 unavailable", e);
         }
-    });
+    }
 
     private final ByteArrayOutputStream out;
     private final int threshold;
@@ -55,8 +55,7 @@ public final class TailOutputStream extends OutputStream {
 
     private void spill() {
         prefixAndInitialTail = out.toByteArray();
-        digest = TL_SHA256.get();
-        digest.reset();
+        digest = newDigest();
         if (tailBytes > 0) {
             digest.update(prefixAndInitialTail, tailStart, tailBytes);
         }

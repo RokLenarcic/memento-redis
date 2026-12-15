@@ -7,7 +7,7 @@
             [taoensso.carmine.connections :as car-conns])
   (:import (clojure.lang IDeref)
            (java.lang.ref WeakReference)
-           (java.util ArrayList Map$Entry)
+           (java.util ArrayList Map$Entry WeakHashMap)
            (java.util.concurrent ConcurrentHashMap)
            (java.util.concurrent.atomic AtomicLong)
            (java.util.function BiFunction)
@@ -77,6 +77,27 @@
    Domains are retained so off-heap entries remain invalidatable after cache objects are collected."
   (ConcurrentHashMap. (int 4) (float 0.75) (int 8)))
 
+(def ^:private ^WeakHashMap deferred-conns
+  ;; A resolver only needs to be tracked until its first domain is registered.
+  ;; Weak keys let unused caches and their connection sources be collected.
+  (WeakHashMap.))
+
+(defn register-deferred-conn! [resolver]
+  (locking deferred-conns
+    (.put deferred-conns resolver true))
+  nil)
+
+(defn unregister-deferred-conn! [resolver]
+  (locking deferred-conns
+    (.remove deferred-conns resolver))
+  nil)
+
+(defn- resolve-deferred-conns! []
+  (let [resolvers (locking deferred-conns
+                    (vec (.keySet deferred-conns)))]
+    ;; Resolve outside the registry lock: user code and registration can do I/O.
+    (run! (fn [resolve-conn] (resolve-conn)) resolvers)))
+
 (def ^AtomicLong retirement-epoch
   "Monotonically incremented whenever a connection is retired so cached
    connection resolvers re-register if a live cache is subsequently used."
@@ -103,9 +124,9 @@
     (catch Throwable cleanup
       (record-failure! failures cleanup))))
 
-(defn- finalize-domain! [failures domain {:keys [ids token invalidate?]}]
+(defn- finalize-domain! [failures domain {:keys [ids token invalidate? require-lease?]}]
   (try
-    (finalize-domain-invalidation! domain ids token invalidate?)
+    (finalize-domain-invalidation! domain ids token invalidate? require-lease?)
     (catch Throwable failure
       (record-failure! failures failure))))
 
@@ -136,12 +157,23 @@
              {:active-fade-ms active-invalidation-fade-ms
               :sec-id-epoch-limit sec-id-epoch-limit})))
 
-(defn finalize-domain-invalidation! [[conn :as domain] ids token invalidate?]
-  (car/wcar conn
-    (car/lua finalize-invalidation-script
-             (finalize-keys domain ids token)
-             {:invalidate (if invalidate? 1 0)
-              :sec-id-epoch-limit sec-id-epoch-limit})))
+(defn- expired-invalidation-lease [token dk]
+  (ex-info "Redis invalidation lease expired" {:token token :domain dk}))
+
+(defn finalize-domain-invalidation!
+  ([domain ids token invalidate?]
+   (finalize-domain-invalidation! domain ids token invalidate? false))
+  ([[conn keygen :as domain] ids token invalidate? require-lease?]
+   (let [[epoch lease-present]
+         (car/wcar conn
+           (car/lua finalize-invalidation-script
+                    (finalize-keys domain ids token)
+                    {:invalidate (if invalidate? 1 0)
+                     :require-lease (if require-lease? 1 0)
+                     :sec-id-epoch-limit sec-id-epoch-limit}))]
+     (when (zero? lease-present)
+       (throw (expired-invalidation-lease token (domain-key conn keygen))))
+     epoch)))
 
 (defn- refresh-domain-invalidation! [[conn keygen] token]
   (when-not (= 1 (car/wcar conn
@@ -364,6 +396,7 @@
 
 (defn start-invalidation! [ids]
   (when-let [ids (seq ids)]
+    (resolve-deferred-conns!)
     (let [token (str (java.util.UUID/randomUUID))]
       (locking all-domains
         (let [entries (vec (.entrySet all-domains))
@@ -380,7 +413,7 @@
   (locking all-domains
     (when-let [{:keys [ids domains]} (get @active-invalidations token)]
       (let [failures (ArrayList.)
-            spec {:ids ids :token token :invalidate? invalidate?}]
+            spec {:ids ids :token token :invalidate? invalidate? :require-lease? true}]
         (try
           (doseq [[dk fallback] domains]
             (finalize-domain! failures (current-domain dk fallback) spec))
@@ -391,19 +424,19 @@
   nil)
 
 (defn refresh-active-invalidations! []
-  (let [failures (ArrayList.)
-        records (into #{}
-                      (mapcat (fn [[token {:keys [domains]}]]
-                                (map (fn [[dk fallback]]
-                                       (let [[conn keygen] (current-domain dk fallback)]
-                                         [conn keygen token]))
-                                     domains)))
-                      @active-invalidations)]
-    (doseq [[conn keygen token] records]
+  (let [failures (ArrayList.)]
+    (doseq [[token {:keys [domains]}] @active-invalidations
+            [dk fallback] domains]
       (try
-        (car/wcar conn
-          (car/pexpire (keys/active-invalidation-key keygen token)
-                       active-invalidation-fade-ms))
+        (let [[conn keygen] (current-domain dk fallback)
+              refreshed (car/wcar conn
+                          (car/pexpire (keys/active-invalidation-key keygen token)
+                                       active-invalidation-fade-ms))]
+          (when (and (zero? refreshed)
+                     ;; Finalization can remove the lease while a refresh is in flight.
+                     (locking all-domains
+                       (identical? fallback (get-in @active-invalidations [token :domains dk]))))
+            (throw (expired-invalidation-lease token dk))))
         (catch Throwable failure
           (record-failure! failures failure))))
     (throw-first-failure! failures)))

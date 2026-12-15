@@ -6,10 +6,12 @@
             [memento.redis.test-util :as util]
             [memento.base :as b]
             [memento.redis.keys :as keys]
+            [memento.redis.loader :as loader]
             [memento.redis.sec-index :as sec-index]
             [taoensso.carmine :as car]
             [memento.redis.cache :as cache])
-  (:import (java.util.concurrent ConcurrentHashMap)))
+  (:import (java.util.concurrent ConcurrentHashMap)
+           (memento.mount IMountPoint)))
 
 (use-fixtures :each util/fixture-wipe)
 
@@ -161,6 +163,25 @@
         (memo-clear-cache! c)
         (is (= {:as-map {} :domains 0}
                {:as-map (as-map f) :domains (.size domains)}))))))
+
+(deftest invalidation-discovers-deferred-connection-before-first-read-test
+  (with-isolated-domains
+    (fn [^ConcurrentHashMap domains _]
+      (let [conn (atom nil)
+            c (create (assoc util/cache-conf mr/conn #(deref conn)))
+            f (bind (constantly :fresh) {mc/id ::deferred} c)
+            k ((-> c :fns :key-fn) (.segment ^IMountPoint f) nil)
+            active-key (keys/active-invalidation-records-key util/test-keygen)
+            sec-id ::deferred]
+        ;; Seed what another process cached without registering its domain here.
+        (loader/put-value {} util/test-keygen k (with-sec-id :stale sec-id) nil)
+        (reset! conn {})
+        (let [active-count (with-invalidation [sec-id]
+                             (car/wcar {} (car/scard active-key)))]
+          (is (= [1 0 :fresh] [active-count (car/wcar {} (car/exists k)) (f)])))
+        (is (true? (mr/retire-conn! {})))
+        (memo-clear-sec-id! sec-id)
+        (is (zero? (.size domains)))))))
 
 (deftest cache-resumes-after-a-nil-connection-test
   (with-isolated-domains

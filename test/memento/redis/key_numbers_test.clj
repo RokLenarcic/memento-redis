@@ -23,12 +23,12 @@
         seg (segment [:seg 1])
         entry-keys (mapv #(keys/entry-key % "c" seg [1]) keygens)
         default-keygen (keys/default-keys-generator "NUM-TEST" "NUMS-TEST" :stringify)]
-    (is (= {:default-matches-value? true
+    (is (= {:default-matches-clojure? true
             :headers [[0 60 0x01] [0 60 0x11] [0 60 0x21]]
             :distinct-entries 3
             :distinct-sec-indexes 3
             :distinct-epochs 3}
-           {:default-matches-value? (= (keys/entry-key default-keygen "c" seg [1]) (first entry-keys))
+           {:default-matches-clojure? (= (keys/entry-key default-keygen "c" seg [1]) (second entry-keys))
             :headers (mapv #(vec (take 3 (p/byte-str %))) entry-keys)
             :distinct-entries (count (set entry-keys))
             :distinct-sec-indexes (count (into #{} (map keys/sec-indexes-key) keygens))

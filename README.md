@@ -61,6 +61,7 @@ Whenever a calculation is superseded or invalidated in flight, ownership and epo
 - **Secondary-ID invalidation** (`m/memo-clear-sec-id!`, `m/with-invalidation`) coordinates across all JVMs sharing the same Redis database:
   - `memo-clear-sec-id!` atomically removes stored entries tagged with the given IDs and causes overlapping in-flight loads for those IDs to discard their result and recompute.
   - `with-invalidation` keeps a leased lockout record in Redis for the duration of a write block. While active, cached entries with matching secondary IDs are withheld (callers wait instead of reading stale hits) and overlapping loads cannot publish until the block finishes and clears the index.
+  - If the lease expires before finalization, `with-invalidation` still clears matching entries after a successful write, then reports the expired lease. The underlying write may already have committed, and reads during the gap may have seen stale data.
 - **Already-completed reads:** Once a Redis fetch or load completion succeeds, callers already attached to that local load receive that value even if an invalidation arrives moments later. Subsequent calls read the post-invalidation state from Redis.
 
 ### Multi-Tier Caches (e.g. Caffeine + Redis)
@@ -80,6 +81,7 @@ Every cache configuration must include `mr/conn` (`:memento.redis/conn`), which 
 `IDeref` and 0-arg function connections are dereferenced/invoked on each cache operation:
 
 - **Bypassing the cache with `nil`:** When an `IDeref` or 0-arg function returns `nil`, caching is bypassed—the underlying function runs directly and no Redis operations occur. This is handy for tests without Redis or deferred system startup (Component, Integrant, Mount).
+- **Invalidation before the first cache read:** If a connection source returned `nil` at cache creation, secondary-ID invalidation resolves it again before starting. This lets a write-only process invalidate an initialized Redis connection without first reading from that cache.
 - **Connection pool rotation:** Replacing a closed Carmine connection pool with a new pool pointing to the same Redis database (`host`/`port`/`db`) updates secondary-ID invalidation and background maintenance automatically.
 - **Permanent shutdown:** When permanently closing a Redis connection (e.g. in Component/Integrant stop hooks or test teardown), call `(mr/retire-conn! conn)` (accepts a connection, cache, or memoized function) so Memento stops contacting the closed pool during invalidation and cleanup.
 
@@ -157,7 +159,7 @@ A single Redis database holds flat keys for potentially many caches and function
 
 By default, Memento Redis encodes keys and secondary IDs using [Equibytes](https://github.com/RokLenarcic/equibytes):
 
-- Equivalent values produce identical Redis keys regardless of concrete collection type, map/set insertion order, or numeric representation (for example, `(f 1)` and `(apply f (list 1))`, `(int 1)` / `(long 1)` / `1.0` / `1M`, `0.1` / `0.1M` / `1/10`, or maps/sets with different insertion orders). Exact rationals stay distinct from truncated floats (`1/3` ≠ `0.3333333333333333`). Metadata on arguments is ignored for key identity.
+- Equivalent values produce identical Redis keys regardless of concrete collection type, map/set insertion order, or numeric representation within the configured policy. For example, `(f 1)` and `(apply f (list 1))` share a key, as do `(int 1)` and `(long 1)` under the default policy. Metadata on arguments is ignored for key identity.
 - Entry argument and secondary-ID key tails over 128 bytes are streamed into SHA-256 (32 bytes) automatically, keeping Redis keys compact without breaking `as-map`, `memo-clear!`, `memo-clear-cache!`, or `mr/nuke!!`.
 - Cached values (and trailing `as-map` key metadata) over 2 KB are automatically DEFLATE-compressed when compression shrinks them.
 
@@ -165,8 +167,8 @@ By default, Memento Redis encodes keys and secondary IDs using [Equibytes](https
 
 Set `mr/numbers` (`:memento.redis/numbers`) on a cache to control Equibytes' `:numbers` policy for cache names, segment IDs, arguments, and secondary IDs:
 
-- **`:value` (default):** Transitive numeric `==` across all finite numeric types via reduced rationals (`1`, `(int 1)`, `1N`, `1.0`, `1M`, and `1.00M` all match; `0.1`, `0.1M`, and `1/10` all match; `-0.0`, `0.0`, and `0` all match).
-- **`:clojure`:** Clojure `=` numeric categories (`1`, `(int 1)`, and `1N` match; `1.0` and `(float 1.0)` match with `-0.0` = `0.0`; `1.0M`, `1.00M`, and `1M` match; integers, floats, decimals, and ratios stay distinct from one another).
+- **`:clojure` (default):** Clojure `=` numeric categories (`1`, `(int 1)`, and `1N` match; `1.0` and `(float 1.0)` match with `-0.0` = `0.0`; `1.0M`, `1.00M`, and `1M` match; integers, floats, decimals, and ratios stay distinct from one another). Use this policy with Caffeine tiers so numeric secondary IDs match the same way in both caches.
+- **`:value`:** Transitive numeric `==` across all finite numeric types via reduced rationals (`1`, `(int 1)`, `1N`, `1.0`, `1M`, and `1.00M` all match; `0.1`, `0.1M`, and `1/10` all match; `-0.0`, `0.0`, and `0` all match).
 - **`:strict`:** Concrete JVM numeric types and `BigDecimal` scale (`(int 1)` ≠ `1`, `1.0M` ≠ `1.00M`, `-0.0` ≠ `0.0`). Note that `as-map` returns a Clojure map keyed by Clojure `=`, so entries stored under distinct `:strict` keys that compare equal under Clojure `=` (such as `(int 1)` and `1`) share one map key in `as-map` even though they remain distinct in Redis.
 
 Each `mr/numbers` policy uses an isolated Redis keyspace and secondary-index domain, so caches with different policies do not collide and each invalidates secondary IDs according to its own numeric policy. `mr/numbers` applies to the default `KeysGenerator` and is unused when a custom `mr/keygen` is provided.
@@ -201,23 +203,15 @@ If you memoize bare function objects without `mc/id`, `mr/anon-key` (`:memento.r
 
 Although Redis key tails over 128 bytes are SHA-256 hashed automatically (and `as-map` metadata over 2 KB is DEFLATE-compressed), functions taking very large arguments (such as full JSON payloads or documents) can avoid storing the full argument structure in entry metadata altogether by hashing arguments in `mc/key-fn`:
 
+`mr/sha1` and `mr/sha256` hash the Equibytes canonical binary form of their input. The 1-arg form uses Equibytes' default `:value` numeric policy. Pass an Equibytes options map (or pre-compiled `equibytes.core/options`) to the 2-arg form to match the Redis cache's `mr/numbers` policy, including the default `:clojure`:
+
 ```clojure
 (def hashed-cache
   {mc/type mr/cache
    mr/conn {}
-   mc/key-fn mr/sha256}) ; or mr/sha1
+   mc/key-fn #(mr/sha256 % {:numbers :clojure})}) ; or mr/sha1 with the same options
 
 (m/memo #'render-document hashed-cache)
-```
-
-`mr/sha1` and `mr/sha256` hash the Equibytes canonical binary form of their input, so equivalent Clojure values produce the same digest. The 1-arg form always uses Equibytes' default `:value` numeric policy; pass an Equibytes options map (or pre-compiled `equibytes.core/options`) to the 2-arg form when matching a non-default `mr/numbers` policy:
-
-```clojure
-(def clojure-hashed-cache
-  {mc/type mr/cache
-   mr/conn {}
-   mr/numbers :clojure
-   mc/key-fn #(mr/sha256 % {:numbers :clojure})})
 ```
 
 ### Hit Detection and Return Transforms
